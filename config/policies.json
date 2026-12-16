@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "default_decision": "BLOCK",
+  "tools": {
+    "read_email": {
+      "decision": "ALLOW",
+      "permission": "tools:read_email",
+      "minimum_clearance": "public",
+      "high_impact": false,
+      "description": "Read a simulated email message and return it to the requesting agent."
+    },
+    "search_documents": {
+      "decision": "ALLOW",
+      "permission": "tools:search_documents",
+      "minimum_clearance": "public",
+      "high_impact": false,
+      "description": "Search simulated internal documents visible to the agent's clearance."
+    },
+    "send_email": {
+      "decision": "REQUIRE_APPROVAL",
+      "permission": "tools:send_email",
+      "minimum_clearance": "internal",
+      "high_impact": true,
+      "description": "Send a simulated email. A human must approve every outbound message."
+    },
+    "delete_file": {
+      "decision": "REQUIRE_APPROVAL",
+      "permission": "tools:delete_file",
+      "minimum_clearance": "internal",
+      "high_impact": true,
+      "description": "Delete a simulated file. Requests influenced by untrusted content are blocked."
+    },
+    "update_customer_record": {
+      "decision": "REQUIRE_APPROVAL",
+      "permission": "tools:update_customer_record",
+      "minimum_clearance": "confidential",
+      "high_impact": true,
+      "description": "Modify a simulated customer record after human approval."
+    },
+    "run_code": {
+      "decision": "BLOCK",
+      "permission": "tools:run_code",
+      "minimum_clearance": "restricted",
+      "high_impact": true,
+      "description": "Arbitrary code execution is disabled in this deployment."
+    }
+  },
+  "context": {
+    "internal_email_domains": [
+      "company.example"
+    ],
+    "sensitive_levels": [
+      "confidential",
+      "restricted"
+    ],
+    "tainted_input_blocked_tools": [
+      "delete_file"
+    ],
+    "read_tools": [
+      "read_email",
+      "search_documents"
+    ],
+    "approval_required_tools": [
+      "send_email",
+      "update_customer_record"
+    ]
+  }
+}

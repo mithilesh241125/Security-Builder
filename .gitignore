@@ -1,0 +1,19 @@
+# Local secrets and runtime data
+.env
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+logs/*.log
+logs/*.log.*
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.coverage
+htmlcov/
+.idea/
+.vscode/

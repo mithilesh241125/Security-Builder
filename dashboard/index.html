@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Security Bouncer · Security Operations</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/script.js" defer></script>
+</head>
+<body>
+  <!-- Login view -->
+  <div id="login-view" class="auth-shell">
+    <section class="auth-brand" aria-label="Product introduction">
+      <div class="brand brand-large">
+        <span class="brand-mark">SB</span>
+        <div>
+          <span class="brand-name">Security Bouncer</span>
+          <span class="brand-sub">Provenance-aware gateway for multi-agent AI</span>
+        </div>
+      </div>
+      <p class="auth-kicker">Zero-trust control plane for AI tool calls</p>
+      <h1>Every action passes the Bouncer. Every influence leaves a trail.</h1>
+      <p class="auth-lede">
+        AI assistants can read external content, but they cannot launder its origin.
+        Provenance travels with every summary, and sensitive tool calls wait for a human.
+      </p>
+
+      <ol class="auth-flow" aria-label="Request flow">
+        <li>
+          <span class="flow-index">01</span>
+          <div><strong>Ingest &amp; tag</strong><span>Trusted adapters label external content RED and verified internal content GREEN.</span></div>
+        </li>
+        <li>
+          <span class="flow-index">02</span>
+          <div><strong>Track taint</strong><span>Derived artifacts keep lineage and inherit untrusted provenance.</span></div>
+        </li>
+        <li>
+          <span class="flow-index">03</span>
+          <div><strong>Decide &amp; review</strong><span>Policy allows, blocks, or pauses the exact action for human approval.</span></div>
+        </li>
+      </ol>
+
+      <div class="auth-footnote">
+        <span class="dot dot-green"></span>
+        Simulated environment only · No real email, file deletion, or external network calls
+      </div>
+    </section>
+
+    <section class="auth-card" aria-label="Dashboard sign in">
+      <div class="auth-card-head">
+        <span class="eyebrow">Human approval plane</span>
+        <h2>Sign in to the console</h2>
+        <p>Use a local account generated in <code>.env</code> by <code>scripts/bootstrap_env.py</code>.</p>
+      </div>
+      <form id="login-form" autocomplete="off" novalidate>
+        <label class="field">
+          <span>Username</span>
+          <input id="login-username" name="username" type="text" maxlength="80" required autocomplete="username" placeholder="reviewer">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" name="password" type="password" maxlength="200" required autocomplete="current-password" placeholder="Password from .env">
+        </label>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button id="login-submit" class="btn btn-primary btn-block" type="submit">Sign in securely</button>
+      </form>
+      <div class="auth-card-foot">
+        <div class="mini-role"><span class="role-dot role-admin"></span><strong>admin</strong> manage agents &amp; approve</div>
+        <div class="mini-role"><span class="role-dot role-reviewer"></span><strong>reviewer</strong> approve or deny actions</div>
+        <div class="mini-role"><span class="role-dot role-viewer"></span><strong>viewer</strong> read-only visibility</div>
+      </div>
+      <p class="auth-warning">Never reuse production passwords here. Sessions use HttpOnly, SameSite=Strict cookies and per-session CSRF tokens.</p>
+    </section>
+  </div>
+
+  <!-- Authenticated application -->
+  <div id="app-view" class="app-shell" hidden>
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">SB</span>
+        <div>
+          <span class="brand-name">Security Bouncer</span>
+          <span class="brand-sub">Gateway console</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Dashboard sections">
+        <button class="nav-item is-active" type="button" data-section="overview">
+          <span class="nav-index">01</span><span>Overview</span>
+        </button>
+        <button class="nav-item" type="button" data-section="agents">
+          <span class="nav-index">02</span><span>Agent Management</span>
+        </button>
+        <button class="nav-item" type="button" data-section="requests">
+          <span class="nav-index">03</span><span>Security Requests</span>
+        </button>
+        <button class="nav-item" type="button" data-section="approvals">
+          <span class="nav-index">04</span><span>Pending Approvals</span><span id="pending-badge" class="nav-badge" hidden>0</span>
+        </button>
+        <button class="nav-item" type="button" data-section="provenance">
+          <span class="nav-index">05</span><span>Taint Tracking</span>
+        </button>
+        <button class="nav-item" type="button" data-section="audit">
+          <span class="nav-index">06</span><span>Audit Logs</span>
+        </button>
+        <button class="nav-item" type="button" data-section="policies">
+          <span class="nav-index">07</span><span>Policy Configuration</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="user-chip">
+          <span id="user-avatar" class="user-avatar">?</span>
+          <div class="user-meta">
+            <strong id="user-name">—</strong>
+            <span id="user-role">—</span>
+          </div>
+        </div>
+        <button id="logout-btn" class="btn btn-ghost btn-block" type="button">Sign out</button>
+        <p class="sidebar-note">Simulation mode · SQLite audit trail</p>
+      </div>
+    </aside>
+
+    <div class="main-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Security operations</p>
+          <h1 id="page-title">Overview</h1>
+        </div>
+        <div class="topbar-actions">
+          <span class="live-pill"><span class="live-dot"></span>Live</span>
+          <button id="refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <main class="content" id="content">
+        <section id="section-overview" class="panel-section" aria-labelledby="page-title">
+          <div id="overview-stats" class="stats-grid"></div>
+          <div class="grid-2">
+            <article class="card">
+              <div class="card-head">
+                <div><span class="eyebrow">Monitoring</span><h2>Recent security alerts</h2></div>
+              </div>
+              <div id="overview-alerts" class="stack-list"></div>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <div><span class="eyebrow">Fleet</span><h2>Agent activity</h2></div>
+              </div>
+              <div id="overview-agents" class="table-wrap"></div>
+            </article>
+          </div>
+          <article class="card">
+            <div class="card-head">
+              <div><span class="eyebrow">Traffic</span><h2>Latest security requests</h2></div>
+            </div>
+            <div id="overview-requests" class="table-wrap"></div>
+          </article>
+          <article class="card">
+            <div class="card-head">
+              <div><span class="eyebrow">Simulation proof</span><h2>Mock email outbox</h2></div>
+              <span id="overview-outbox-count" class="badge badge-neutral">0 sent</span>
+            </div>
+            <div id="overview-outbox" class="stack-list"></div>
+          </article>
+        </section>
+
+        <section id="section-agents" class="panel-section" hidden>
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Identities &amp; RBAC</span>
+                <h2>Registered agents</h2>
+                <p class="card-sub">Clearance enforces attribute-based limits. Permissions are checked before any tool policy.</p>
+              </div>
+            </div>
+            <div id="agents-table" class="table-wrap"></div>
+            <p id="agents-note" class="hint"></p>
+          </article>
+        </section>
+
+        <section id="section-requests" class="panel-section" hidden>
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Policy decisions</span>
+                <h2>Security requests</h2>
+                <p class="card-sub">Every tool request, including blocked ones, is recorded. Select a row to inspect parameters, reasons, and provenance.</p>
+              </div>
+              <label class="inline-filter">
+                <span>Status</span>
+                <select id="request-status-filter">
+                  <option value="">All statuses</option>
+                  <option value="executed">Executed</option>
+                  <option value="pending_approval">Pending approval</option>
+                  <option value="blocked">Blocked</option>
+                  <option value="denied">Denied</option>
+                  <option value="expired">Expired</option>
+                  <option value="failed">Failed</option>
+                </select>
+              </label>
+            </div>
+            <div id="requests-table" class="table-wrap"></div>
+          </article>
+        </section>
+
+        <section id="section-approvals" class="panel-section" hidden>
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Human-in-the-loop</span>
+                <h2>Pending approvals</h2>
+                <p class="card-sub">Approval is bound to the exact request. Approving executes only the action shown here; denying executes nothing.</p>
+              </div>
+              <span id="approval-role-note" class="badge badge-neutral"></span>
+            </div>
+            <div id="approvals-pending" class="approval-grid"></div>
+          </article>
+          <article class="card">
+            <div class="card-head">
+              <div><span class="eyebrow">Accountability</span><h2>Approval history</h2></div>
+            </div>
+            <div id="approvals-history" class="table-wrap"></div>
+          </article>
+        </section>
+
+        <section id="section-provenance" class="panel-section" hidden>
+          <div class="taint-layout">
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <span class="eyebrow">Data lineage</span>
+                  <h2>Tracked artifacts</h2>
+                  <p class="card-sub">RED and UNKNOWN artifacts are untrusted, not necessarily malicious. Select an artifact to inspect its lineage.</p>
+                </div>
+              </div>
+              <div id="artifacts-table" class="table-wrap"></div>
+            </article>
+            <article class="card artifact-detail-card">
+              <div id="artifact-detail" class="artifact-detail">
+                <div class="empty-state"><strong>No artifact selected</strong><span>Choose an artifact from the list to view its provenance.</span></div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section id="section-audit" class="panel-section" hidden>
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Append-only trail</span>
+                <h2>Audit logs</h2>
+                <p class="card-sub">Security facts and identifiers only — artifact bodies, credentials, and review comments are never written to the audit log.</p>
+              </div>
+              <div class="toolbar">
+                <input id="audit-search" type="search" maxlength="100" placeholder="Filter loaded events…" aria-label="Filter audit events">
+                <select id="audit-outcome-filter" aria-label="Filter by outcome">
+                  <option value="">All outcomes</option>
+                  <option value="SUCCESS">SUCCESS</option>
+                  <option value="ALLOWED">ALLOWED</option>
+                  <option value="BLOCKED">BLOCKED</option>
+                  <option value="DENIED">DENIED</option>
+                  <option value="APPROVED">APPROVED</option>
+                  <option value="PENDING_REVIEW">PENDING_REVIEW</option>
+                  <option value="EXPIRED">EXPIRED</option>
+                  <option value="INVALIDATED">INVALIDATED</option>
+                  <option value="REJECTED">REJECTED</option>
+                  <option value="FAILED">FAILED</option>
+                  <option value="UPDATED">UPDATED</option>
+                  <option value="RECEIVED">RECEIVED</option>
+                </select>
+              </div>
+            </div>
+            <div id="audit-table" class="table-wrap"></div>
+          </article>
+        </section>
+
+        <section id="section-policies" class="panel-section" hidden>
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Deny by default</span>
+                <h2>Policy configuration</h2>
+                <p class="card-sub">Read-only view of the active <code>config/policies.json</code>. Context rules can only make a decision stricter: ALLOW → REQUIRE_APPROVAL → BLOCK.</p>
+              </div>
+              <span class="badge badge-neutral">version <span id="policy-version">—</span></span>
+            </div>
+            <div id="policies-content"></div>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <dialog id="detail-dialog" class="detail-dialog" aria-labelledby="detail-title">
+    <div class="dialog-head">
+      <div>
+        <span class="eyebrow">Request details</span>
+        <h2 id="detail-title">Tool request</h2>
+      </div>
+      <button type="button" class="btn btn-secondary" data-action="close-dialog">Close</button>
+    </div>
+    <div id="detail-body" class="dialog-body"></div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
