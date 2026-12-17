@@ -5,7 +5,7 @@ Use this page to talk about the project confidently and honestly. It contains a 
 ## 1. Résumé description
 
 **Security Bouncer — Provenance-Aware Security Gateway for Multi-Agent AI**
-Built a FastAPI/SQLite security gateway that mediates every AI-agent tool call. Implemented trusted-boundary provenance tagging (`GREEN`/`RED`/`UNKNOWN`), artifact-level taint propagation with lineage, a deny-by-default policy engine combining RBAC and clearance ABAC, and HMAC-bound single-use human approvals. Designed an append-only audit trail with secret/content redaction and a strict-CSP operations dashboard. Validated with 106 automated tests, 18 labelled attack scenarios, a 12-step prompt-injection exfiltration simulation, and 53 real-browser checks.
+Built a FastAPI/SQLite security gateway that mediates every AI-agent tool call. Implemented trusted-boundary provenance tagging (`GREEN`/`RED`/`UNKNOWN`), artifact-level taint propagation with lineage, a deny-by-default policy engine combining RBAC and clearance ABAC, and HMAC-bound single-use human approvals whose fingerprint covers a computed-SHA-256 target snapshot. Added pattern-based outbound DLP, server-managed task context, append-only audit/state-history triggers, body-size/rate-limit/security-header middleware and SQLite WAL. Upgraded FastAPI/Starlette to close CVE-2025-62727. Validated with 157 automated tests (including 8 real-browser Playwright dashboard tests), 18 labelled attack scenarios and a 12-step prompt-injection exfiltration simulation.
 
 **Short version (one line):**
 Built a provenance-aware security gateway that blocks prompt-injection-driven tool abuse in multi-agent AI systems, with taint tracking, deny-by-default policy, and human-approved high-impact actions.
@@ -16,7 +16,7 @@ Built a provenance-aware security gateway that blocks prompt-injection-driven to
 >
 > Security Bouncer puts a gateway between agents and tools. External content is tagged `RED` at the trusted ingestion boundary, and that taint follows every derived artifact through explicit lineage, so relabeling or summarizing cannot launder it. A deterministic policy engine combines RBAC, clearance, provenance, and destination checks; decisions can only escalate, and unknown tools or policy failures fail closed. Destructive actions driven by untrusted data are blocked, and sensitive sends pause for a human. The approval is bound to the exact request by an HMAC fingerprint, expires, and is single-use, so it cannot be replayed or tampered with. Agents never touch tools directly.
 >
-> I validated it with 106 tests, 18 labelled attack scenarios, a 12-step exfiltration demo, and real-browser checks. It does not claim to prevent prompt injection — it limits the blast radius and leaves an audit trail.
+> I validated it with 157 tests, 18 labelled attack scenarios, a 12-step exfiltration demo, and 8 real-browser Playwright tests inside pytest. It does not claim to prevent prompt injection - it limits the blast radius and leaves an audit trail.
 
 ## 3. Architecture questions
 
@@ -137,7 +137,7 @@ Each artifact stores `content_sha256`. The dashboard and artifact detail endpoin
 - An approval suite for replay, expiry, tampering, revalidation, and restart.
 - 18 labelled end-to-end attack scenarios plus legitimate workflows.
 - A 12-step HTTP demo against a real server.
-- 53 Playwright browser checks across all dashboard sections, roles, and mobile layout.
+- 8 Playwright browser tests in `tests/test_playwright_dashboard.py` against a live Uvicorn server: login, all sections, approve/deny execution, viewer RBAC, admin agent toggle, detail dialog, logout, mobile layout, CSP and no third-party requests.
 
 ### "What was the most valuable test?"
 
@@ -149,7 +149,7 @@ Inject a policy evaluation exception and assert the request is recorded as `BLOC
 
 ### "What is not covered?"
 
-Prompt-injection prevention, real DLP, malware scanning, rate limiting, MFA, distributed approval coordination, and protection from a compromised gateway or database owner. The limitations page lists these explicitly.
+Prompt-injection prevention, production-grade DLP beyond the built-in regex/Luhn rules for outbound email, malware scanning, distributed rate limiting, MFA, distributed approval coordination, and protection from a compromised gateway or database owner. The limitations page lists these explicitly.
 
 ## 9. Design trade-off questions
 

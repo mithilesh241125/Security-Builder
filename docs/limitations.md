@@ -25,7 +25,7 @@ A sufficiently creative attacker, a careless reviewer, or a compromised componen
 
 ## 3. Model output is not mediated
 
-If an agent prints phishing text, secrets, or injected content back into a chat with a user, that output never passes through the gateway. Output filtering, DLP, and rendering safety are out of scope.
+If an agent prints phishing text, secrets, or injected content back into a chat with a user, that output never passes through the gateway. Output filtering and rendering safety are out of scope. The gateway's DLP only inspects outbound `send_email` requests (subject, body and resolved attachment content) with pattern rules; it does not inspect model chat output or other tools.
 
 ## 4. Single-process assumptions
 
@@ -36,11 +36,11 @@ If an agent prints phishing text, secrets, or injected content back into a chat 
 
 ## 5. Authentication gaps
 
-- No MFA, account lockout, or login rate limiting.
-- No password reset, rotation UI, or session management screen.
+- No MFA or persistent account lockout. Login and API rate limits are in-process sliding windows only: they reset on restart and are not shared across workers.
+- No password reset UI or session management screen. Changing a configured human password rotates the stored hash and revokes that user's sessions on the next startup (credential sync); expired sessions are revoked and stale revoked rows purged.
 - Sessions are opaque bearer cookies; theft of a cookie plus its CSRF token allows decisions until expiry.
 - Agent keys are long-lived environment values; rotation requires editing `.env` and restarting.
-- `Secure` cookies are configurable and may be off for local HTTP.
+- `Secure` cookies are configurable and may be off for local HTTP (production configuration refuses to start with `BOUNCER_SESSION_COOKIE_SECURE=false`).
 
 ## 6. Authorization gaps
 
@@ -51,17 +51,19 @@ If an agent prints phishing text, secrets, or injected content back into a chat 
 
 ## 7. Audit limitations
 
-- Append-only is enforced by SQLite triggers at the application/database level, not cryptographic chaining.
+- Append-only is enforced by SQLite triggers at the application/database level, not cryptographic chaining of audit rows.
+- Tool-request state transitions are recorded in a separate table with an HMAC per row; this detects row tampering but does not prevent a database owner from dropping triggers.
 - A database owner can drop triggers or edit the file.
 - There is no external WORM sink, log shipping, or SIEM integration.
-- Audit details are redacted and truncated, which is good for secrets but can reduce forensic depth.
+- Audit details are recursively redacted and truncated, which is good for secrets but can reduce forensic depth.
 - Review notes are stored on the approvals table for dashboard history; they are permissioned but not immutable.
 
 ## 8. Content and data-protection gaps
 
-- No malware scanning, DLP, content moderation, or classification of free text.
+- No malware scanning, ML-based DLP, content moderation, or automatic classification of free text.
+- The built-in DLP is pattern-based (regex markers, Luhn credit cards, API-key/password patterns) and scans only outbound `send_email` parameters and resolved artifacts; encoded, paraphrased, split or unseen formats can bypass it, and other tools are not scanned for data content.
 - Sensitivity is assigned at ingestion; the gateway does not infer it from content.
-- No automatic redaction of secrets inside artifacts.
+- No automatic redaction of secrets inside stored artifacts.
 - No data retention, legal hold, or erasure workflow.
 - Artifact content is stored in plaintext in SQLite; use disk encryption in any real deployment.
 
@@ -74,8 +76,8 @@ If an agent prints phishing text, secrets, or injected content back into a chat 
 
 ## 10. Availability and abuse
 
-- No rate limiting, request quotas, circuit breaker, or backpressure.
-- An oversized body is rejected at 1.5 MB, but sustained flooding can still exhaust the process.
+- Login/API rate limiting and the 1.5 MB body cap are in-process, per-worker and reset on restart; there are no distributed quotas, circuit breakers, or backpressure.
+- Sustained flooding within the configured limits can still exhaust a single process.
 - No high-availability deployment, health-based failover, or backup automation.
 
 ## 11. Operational gaps
@@ -84,7 +86,7 @@ If an agent prints phishing text, secrets, or injected content back into a chat 
 - No metrics, tracing, or alerting pipeline; the dashboard is a demo view.
 - No migration framework; schema changes require recreation or manual migration.
 - Logging is local and rotating; no centralized collection.
-- Swagger UI at `/docs` loads assets from a CDN, so it uses a relaxed CSP. The dashboard and APIs keep the strict policy.
+- Interactive docs are disabled by default. When enabled with `BOUNCER_ENABLE_DOCS=true`, Swagger/ReDoc load assets from a CDN and use a relaxed CSP, and are reachable from localhost only unless `BOUNCER_DOCS_ALLOW_REMOTE=true`. The dashboard and APIs always keep the strict CSP.
 
 ## 12. Threat-model exclusions
 
@@ -102,10 +104,10 @@ Out of scope by design:
 
 1. A hardened server database with least-privilege roles and row-level security.
 2. A secrets manager and automated key rotation.
-3. MFA, login rate limiting, and session anomaly detection.
+3. MFA, distributed rate limiting, and session anomaly detection.
 4. An external append-only audit sink with hash chaining.
 5. Connector-level isolation: separate credentials, network egress policy, and per-tool sandboxes.
-6. DLP and content classification before egress.
+6. Production-grade DLP and content classification before egress, beyond the built-in regex/Luhn rules.
 7. A policy service with review, signing, and staged rollout.
 8. Metrics, tracing, and SIEM alerting.
 9. Distributed approval coordination and idempotent execution.

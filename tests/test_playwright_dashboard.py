@@ -219,7 +219,7 @@ def test_browser_viewer_role_is_read_only(page, tmp_path):
         page.click('.nav-item[data-section="approvals"]')
         page.wait_for_selector(".approval-card", timeout=10_000)
 
-        assert "Read-only role" in page.inner_text("#approval-role-note")
+        assert "read-only role" in page.inner_text("#approval-role-note").lower()
         assert page.locator(".btn-approve").count() == 0
         assert page.locator(".btn-deny").count() == 0
         assert "cannot approve or deny" in page.inner_text(".locked-note")
@@ -243,6 +243,73 @@ def test_browser_mobile_layout_has_no_horizontal_overflow(page, tmp_path):
         page.wait_for_selector("#section-approvals:not([hidden])", timeout=10_000)
         assert page.is_visible("#section-approvals")
         assert page.evaluate("() => getComputedStyle(document.querySelector('.sidebar')).position") == "static"
+        assert page_errors == []
+        assert csp_errors == []
+
+
+def test_browser_reviewer_denies_request_and_signs_out(page, tmp_path):
+    page_errors, csp_errors = _track_page_errors(page)
+    with _live_server(tmp_path) as (base_url, settings, app):
+        pending = _pending_send(base_url, settings)
+        _login_ok(page, base_url, settings, "reviewer")
+        page.click('.nav-item[data-section="approvals"]')
+        page.wait_for_selector(f'.approval-card[data-approval-id="{pending["approval"]["id"]}"]', timeout=10_000)
+
+        page.click(".btn-deny")
+        page.wait_for_selector("#toast:not([hidden])", timeout=10_000)
+        assert "Denied" in page.inner_text("#toast")
+        page.wait_for_function(
+            "(id) => !document.querySelector(`.approval-card[data-approval-id='${id}']`)",
+            arg=pending["approval"]["id"],
+            timeout=10_000,
+        )
+        assert app.state.mock_email.outbox() == []
+        assert "DENIED" in page.inner_text("#approvals-history")
+
+        page.click("#logout-btn")
+        page.wait_for_selector("#login-view:not([hidden])", timeout=10_000)
+        assert page.locator("#app-view").is_hidden()
+        assert "signed out" in page.inner_text("#login-error").lower()
+        session_cookies = [c for c in page.context.cookies() if c["name"] == "bouncer_session" and c["value"]]
+        assert session_cookies == []
+        assert page_errors == []
+        assert csp_errors == []
+
+
+def test_browser_admin_toggles_agent_and_inspects_request(page, tmp_path):
+    page_errors, csp_errors = _track_page_errors(page)
+    with _live_server(tmp_path) as (base_url, settings, app):
+        pending = _pending_send(base_url, settings)
+        page.on("dialog", lambda dialog: dialog.accept())
+        _login_ok(page, base_url, settings, "admin")
+
+        page.click('.nav-item[data-section="agents"]')
+        toggle = 'button[data-action="toggle-agent"][data-agent-id="assistant_3"]'
+        page.wait_for_selector(toggle + '[data-next-active="false"]', timeout=10_000)
+        page.click(toggle)
+        page.wait_for_selector("#toast:not([hidden])", timeout=10_000)
+        assert "assistant_3 is now disabled" in page.inner_text("#toast")
+        page.wait_for_selector(toggle + '[data-next-active="true"]', timeout=10_000)
+
+        with httpx.Client(base_url=base_url, timeout=10) as http:
+            denied = http.get(
+                "/api/v1/artifacts",
+                headers={"Authorization": f"Bearer {settings.assistant_3_key}"},
+            )
+        assert denied.status_code == 403
+
+        page.click('.nav-item[data-section="requests"]')
+        inspect_selector = f'#requests-table button[data-action="inspect-request"][data-request-id="{pending["id"]}"]'
+        page.wait_for_selector(inspect_selector, timeout=10_000)
+        page.click(inspect_selector)
+        page.wait_for_selector("#detail-dialog[open]", timeout=10_000)
+        assert "send_email" in page.inner_text("#detail-title")
+        detail = page.inner_text("#detail-body")
+        assert "human approval" in detail.lower()
+        assert "partner@outside.test" in detail
+        page.click('[data-action="close-dialog"]')
+        page.wait_for_function("() => !document.querySelector('#detail-dialog').open", timeout=5_000)
+        assert app.state.mock_email.outbox() == []
         assert page_errors == []
         assert csp_errors == []
 

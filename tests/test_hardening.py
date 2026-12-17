@@ -6,14 +6,15 @@ from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from database.db import utcnow
 from database.models import Agent, HumanSession, HumanUser
-from gatekeeper.agent_auth import cleanup_sessions, hash_token
+from gatekeeper.agent_auth import cleanup_sessions, hash_token, seed_identities, verify_password
 from gatekeeper.config import ConfigurationError
 from main import create_app
 from tests.conftest import build_settings
+from tests.helpers import TEST_PASSWORDS, seeded_artifact
 
 
 def test_chunked_body_is_counted_and_rejected_with_headers(tmp_path):
@@ -189,3 +190,93 @@ def test_cleanup_sessions_revokes_and_purges_old_rows(client):
         assert hash_token("stale-revoked-token") not in remaining
         expired = session.get(HumanSession, hash_token("expired-token"))
         assert expired is not None and expired.revoked_at is not None
+
+
+def test_credential_rotation_replaces_hash_and_revokes_existing_sessions(client, api, settings):
+    api.login("reviewer")
+    assert client.get("/api/v1/auth/me").status_code == 200
+
+    old_password = TEST_PASSWORDS["reviewer"]
+    new_password = "Rotated-Reviewer-Pass-456!"
+    with client.app.state.db.session_scope() as session:
+        user = session.scalar(select(HumanUser).where(HumanUser.username == settings.reviewer_username))
+        assert user is not None
+        old_hash = user.password_hash
+        assert verify_password(old_password, old_hash)
+
+        rotated = replace(settings, reviewer_password=new_password)
+        seed_identities(session, rotated)
+        session.refresh(user)
+        assert user.password_hash != old_hash
+        assert not verify_password(old_password, user.password_hash)
+        assert verify_password(new_password, user.password_hash)
+
+    # The live session created under the old credential is revoked.
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+    old_login = client.post(
+        "/api/v1/auth/login",
+        json={"username": settings.reviewer_username, "password": old_password},
+    )
+    assert old_login.status_code == 401
+    new_login = client.post(
+        "/api/v1/auth/login",
+        json={"username": settings.reviewer_username, "password": new_password},
+    )
+    assert new_login.status_code == 200, new_login.text
+
+
+def test_file_backed_database_uses_wal_journal_mode(client):
+    assert client.app.state.db.file_backed is True
+    assert client.app.state.db.journal_mode() == "wal"
+
+
+def test_conflicting_simulated_file_ingest_is_rejected_without_replacement(client, api):
+    original = seeded_artifact(client, ("filename", "confidential_report.pdf"))
+    response = api.ingest_internal(
+        source_type="internal_file",
+        content="A different file claiming the same filename.",
+        title="Conflicting upload",
+        sensitivity=original.sensitivity,
+        metadata={"filename": "confidential_report.pdf"},
+    )
+    assert response.status_code == 409, response.text
+    assert "already exists with different content" in response.text
+
+    current = client.app.state.mock_files.get_by_filename("confidential_report.pdf")
+    assert current is not None
+    assert current.artifact_id == original.id
+    assert current.content == original.content
+
+
+def test_dashboard_requests_endpoint_is_not_n_plus_one(client, api):
+    api.login("reviewer")
+    engine = client.app.state.db.engine
+
+    def count_selects_for_requests_endpoint():
+        statements: list[str] = []
+
+        def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", before_cursor_execute)
+        try:
+            response = client.get("/api/v1/dashboard/requests?limit=100")
+        finally:
+            event.remove(engine, "before_cursor_execute", before_cursor_execute)
+        assert response.status_code == 200, response.text
+        return len(statements), response
+
+    api.pending_send(subject="First")
+    api.pending_send(subject="Second")
+    small_count, small = count_selects_for_requests_endpoint()
+    assert small.json()["count"] == 2
+
+    for index in range(6):
+        api.pending_send(subject=f"Extra {index}")
+    large_count, large = count_selects_for_requests_endpoint()
+    assert large.json()["count"] == 8
+
+    # Query count must not grow with the number of requests returned.
+    assert large_count == small_count, (small_count, large_count)

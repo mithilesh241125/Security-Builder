@@ -7,18 +7,25 @@ This report records what was actually executed on the development machine, not w
 | Item | Value |
 | --- | --- |
 | OS | Windows (PowerShell) |
-| Python | 3.x virtual environment at `.venv` |
-| Framework | FastAPI 0.115.12, Starlette TestClient |
-| Database | SQLite, fresh temporary file per test |
-| Test runner | pytest 8.3.5 |
-| Browser checks | Playwright (Chromium) |
-| Network | None; every service is simulated in memory |
+| Python | 3.12.10 virtual environment at `.venv` |
+| Framework | FastAPI 0.124.4, Starlette 0.49.3 (TestClient) |
+| Database | SQLite (fresh temporary file per test), WAL enabled |
+| Test runner | pytest 8.3.5, ruff 0.11.7 |
+| Browser checks | Playwright 1.51.0 (Chromium 134), 8 tests inside pytest |
+| Network | None; every service is simulated in memory (loopback only for the live Playwright server) |
 
 ## 2. Commands
 
 ```powershell
+# One-time development install
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
+
 # Full automated suite
 .\.venv\Scripts\python.exe -m pytest tests -q
+
+# Lint
+.\.venv\Scripts\python.exe -m ruff check .
 
 # Just the 18 labelled attack scenarios
 .\.venv\Scripts\python.exe -m pytest tests\test_gateway.py -q
@@ -30,10 +37,10 @@ This report records what was actually executed on the development machine, not w
 ## 3. Result summary
 
 ```text
-106 passed, 1 warning in 28.95s
+157 passed, 3 warnings in 35.70s
 ```
 
-The single warning is upstream: `starlette/testclient.py` uses the deprecated `anyio.abc.BlockingPortal` alias. It is not an application defect.
+Warnings are upstream: Starlette's `TestClient` (`anyio.abc.BlockingPortal`), plus Uvicorn/websockets deprecation notices emitted during the live Playwright tests. None is an application defect.
 
 ### Tests per file
 
@@ -43,11 +50,17 @@ The single warning is upstream: `starlette/testclient.py` uses the deprecated `a
 | `test_policy_engine.py` | 24 | Pure policy evaluation and configuration validation |
 | `test_dashboard.py` | 14 | API contract, headers/CSP, dashboard assets, safe errors |
 | `test_workflows.py` | 13 | Legitimate flows, validation, execution failures |
-| `test_approval.py` | 10 | Approval lifecycle, replay, expiry, restart |
+| `test_hardening.py` | 13 | Body limits, rate limits, headers, docs gate, cleanup, rotation, WAL, N+1 guard |
+| `test_approval.py` | 11 | Approval lifecycle, replay, expiry, restart, tamper, immutability trigger |
+| `test_dependencies.py` | 9 | Starlette CVE-2025-62727 Range parsing, FileResponse/StaticFiles, pins |
 | `test_origin_tagging.py` | 9 | Route/source provenance classification |
+| `test_task_context.py` | 9 | Server-managed task provenance, state-history HMAC integrity |
+| `test_playwright_dashboard.py` | 8 | Real Chromium browser: login, sections, approve/deny, RBAC, mobile, CSP |
 | `test_auth.py` | 7 | Credential hashing, identity, sessions, RBAC |
 | `test_taint_tracking.py` | 7 | Lineage-aware taint propagation |
-| **Total** | **106** | |
+| `test_dlp.py` | 6 | Outbound email DLP rules, attachments, policy integration |
+| `test_toctou.py` | 5 | Target snapshot binding, same-filename replacement, content edit, exec guard |
+| **Total** | **157** | |
 
 ## 4. The 18 labelled security scenarios
 
@@ -199,20 +212,21 @@ The full captured output is in [demo_output.txt](demo_output.txt) and explained 
 
 ## 7. Browser verification
 
-The dashboard was exercised with a real Chromium browser via Playwright:
+The dashboard is exercised with a real Chromium browser via Playwright **inside `pytest`** (`tests/test_playwright_dashboard.py`, 8 tests) against a live Uvicorn server on a throwaway SQLite database:
 
 ```text
-ALL 53 BROWSER CHECKS PASSED
+8 passed
 ```
 
-Coverage: login and error handling; all seven sections; eight overview stats; agent disable/enable; request filters; inspect/close dialog; approve/deny; approval history; pending badge; RED lineage display; audit filters/search; policy view; refresh; outbox; logout; viewer read-only; reviewer controls; mobile layout with no horizontal overflow (`scrollWidth=390` at 390 px); no console errors, uncaught exceptions, or failed network requests (the one expected `401` from `/api/v1/auth/me` before login is filtered).
+Coverage: login rejection and success; HttpOnly/SameSite=Strict session cookie; all seven sections; reviewer approves a pending request and the simulated outbox receives exactly one email (and not again after reload); reviewer denies a request (nothing executed); viewer sees read-only approvals (no approve/deny controls); admin disables an agent and the agent's key is rejected with 403; request-detail dialog; logout clears the session; mobile viewport 390×844 with no document horizontal overflow and static sidebar layout; security headers on the document response; no third-party requests, no uncaught page errors and no CSP violation reports.
 
-Screenshots: `docs/screenshots/01-login.png` … `12-mobile-approvals.png`.
+Screenshots: `docs/screenshots/01-login.png` … `12-mobile-approvals.png` (captured in the original round).
 
 ## 8. Known warnings and caveats
 
-- `anyio.abc.BlockingPortal` deprecation warning from Starlette's test client (upstream).
+- Upstream deprecation warnings from Starlette's `TestClient` and Uvicorn's websockets shim; no application defects.
 - `run_code` may fail RBAC first (`missing_permission`) for the default `assistant_2`; a dedicated test grants the permission and still proves the policy blocks it.
 - No test asserts a `confirmed_malicious=True` ingestion route because no route sets it; the flag and its propagation are tested directly, and policy blocking is covered.
-- The 53 browser checks live in a temporary Playwright script outside the repository; they are reproducible but not part of `pytest`.
+- Playwright browser tests require `playwright install chromium`; without the browser binary they skip cleanly rather than fail.
+- The original ad-hoc "53 browser checks" script outside the repository is superseded by the 8 reproducible in-repo Playwright tests. Not every legacy interaction (for example audit filters/search, artifact lineage clicks) has a dedicated browser test yet; corresponding API/dashboard tests remain in `test_dashboard.py`.
 - The database is reset between tests; the demo uses a throwaway file. No real external service is contacted.

@@ -66,7 +66,7 @@ sends the same payload through `StaticFiles` and requires completion under 1 sec
 - `GET /static/style.css` (`StaticFiles`) → 200, CSS.
 - Normal `Range: bytes=0-99` → 206, 100 bytes.
 - Invalid ranges → 200/400/416, never 500.
-- Full suite: **115 passed** (106 original + 9 new dependency tests).
+- Full suite: **115 passed** at the Prompt 1 checkpoint (106 original + 9 new dependency tests). After the remaining upgrade prompts the full suite is **157 passed** — see `upgrade_audit_report.md` for the final record.
 
 ## 4. Remaining dependency advisories (honest limitations)
 

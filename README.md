@@ -39,11 +39,14 @@ Security Bouncer addresses the **data-flow and authorization** side of that prob
 | Human auth | PBKDF2-HMAC-SHA256 passwords, opaque hashed session tokens, `HttpOnly` `SameSite=Strict` cookie, per-session CSRF token |
 | Authorization | RBAC permissions + clearance-based ABAC + tool allowlist + per-tool minimum clearance |
 | Policy | Deny-by-default JSON policy; unknown tools blocked; fail closed if evaluation crashes |
-| Approvals | HMAC-SHA256 request fingerprint, TTL expiry, single-use conditional state transition, revalidation before execution |
+| Approvals | HMAC-SHA256 fingerprint over request fields and target snapshot (artifact IDs + computed content SHA-256), TTL expiry, single-use conditional transition, revalidation and last-moment target check before execution |
+| Task context | Server-managed `X-Task-Context` records artifacts returned within a task; policy unions declared, gateway-resolved and task artifacts so agents cannot omit provenance |
+| DLP | Pattern-based outbound email DLP (`config/dlp_policy.json`): secrets, payment cards (Luhn), PII and confidential markers in body/attachments raise policy findings |
+| HTTP hardening | Pure ASGI body-size cap on declared and chunked bodies, sliding-window login/API rate limits, security headers on every response (incl. 413/429/500), docs disabled by default and local-only |
 | Execution | Only the allowlisted executor can touch simulated services; `run_code` has no implementation |
-| Audit | Append-only SQLite triggers, structured events, redaction of sensitive detail keys, SHA-256 artifact integrity |
+| Audit | Append-only SQLite triggers, structured events, recursive redaction, HMAC-protected request state history, WAL journal mode |
 | Dashboard | Seven authenticated sections with working filters, detail dialogs, agent toggles, approval actions, strict CSP |
-| Testing | 106 pytest tests, 18 labelled attack scenarios, 12-step API demo, 53 real-browser checks |
+| Testing | 157 pytest tests (including 8 real-browser Playwright dashboard tests), 18 labelled attack scenarios, 12-step API demo |
 
 ## Architecture at a glance
 
@@ -105,8 +108,12 @@ cd "C:\Users\Lenovo\Desktop\security builder\security-bouncer"
 # 1. Create an isolated environment
 python -m venv .venv
 
-# 2. Install pinned dependencies
+# 2. Install pinned runtime dependencies (and test tools if you want to run tests)
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+# For Playwright browser tests only (one-time download)
+.\.venv\Scripts\python.exe -m playwright install chromium
 
 # 3. Generate local secrets and .env (refuses to overwrite an existing .env)
 .\.venv\Scripts\python.exe scripts\bootstrap_env.py
@@ -118,8 +125,8 @@ python -m venv .venv
 Open:
 
 - Dashboard: <http://127.0.0.1:8000/>
-- Interactive API docs: <http://127.0.0.1:8000/docs>
 - Health: <http://127.0.0.1:8000/health>
+- API docs: disabled by default. To enable locally, set `BOUNCER_ENABLE_DOCS=true` in `.env`, restart, then open <http://127.0.0.1:8000/docs>. Docs are restricted to localhost unless `BOUNCER_DOCS_ALLOW_REMOTE=true`.
 
 Sign-in usernames and randomly generated passwords are in the local `.env` file:
 
@@ -183,18 +190,23 @@ What the 12 steps prove:
 ## Running the tests
 
 ```powershell
+# Install test tools once (dev-only dependencies)
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
+
+# Full suite (unit, API, security scenarios and real-browser Playwright tests)
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
 Current result on this machine:
 
 ```text
-106 passed, 1 warning in 28.95s
+157 passed, 3 warnings in 35.70s
 ```
 
-The warning is an upstream Starlette `TestClient` deprecation (`anyio.abc.BlockingPortal`), not an application failure.
+The warnings are upstream deprecations: Starlette's `TestClient` (`anyio.abc.BlockingPortal`) and Uvicorn's `websockets` compatibility shim. None is an application failure. The Playwright browser tests skip cleanly if Chromium is not installed.
 
-The 18 labelled security tests live in `tests/test_gateway.py` (`test_sec_01` … `test_sec_18`). Full evidence, per-file counts, and the 12-step output are in [docs/security_testing_report.md](docs/security_testing_report.md).
+The 18 labelled security tests live in `tests/test_gateway.py` (`test_sec_01` … `test_sec_18`). The upgrade round added targeted suites for dependency CVEs (`test_dependencies.py`), TOCTOU target swaps (`test_toctou.py`), DLP (`test_dlp.py`), task context/state history (`test_task_context.py`), HTTP/auth hardening (`test_hardening.py`) and real-browser dashboard flows (`test_playwright_dashboard.py`). Full evidence is in [docs/security_testing_report.md](docs/security_testing_report.md) and [docs/upgrade_audit_report.md](docs/upgrade_audit_report.md).
 
 ## API cheatsheet
 
@@ -221,32 +233,42 @@ Complete request/response examples: [docs/api.md](docs/api.md).
 ```text
 security-bouncer/
 ├── main.py                     # app factory, routes, middleware, dashboard serving
-├── config/policies.json        # deny-by-default tool and context policy
+├── config/
+│   ├── policies.json           # deny-by-default tool and context policy
+│   └── dlp_policy.json         # outbound DLP detection rules
 ├── gatekeeper/
 │   ├── config.py               # environment settings validation
-│   ├── agent_auth.py           # agent keys, human sessions, RBAC/CSRF dependencies
-│   ├── request_handler.py      # ingestion, policy, approval, execution orchestration
+│   ├── agent_auth.py           # agent keys, human sessions, RBAC/CSRF, rotation, cleanup
+│   ├── request_handler.py      # ingestion, task context, policy, approval, exact execution
+│   ├── middleware.py           # pure ASGI body limit, headers, docs access control
 │   └── tool_executor.py        # sole allowlisted execution path
 ├── security/
 │   ├── origin_tagger.py        # route/source -> GREEN/RED/UNKNOWN
 │   ├── taint_tracker.py        # lineage-aware artifact taint propagation
 │   ├── provenance.py           # artifact/source persistence and integrity
 │   ├── policy_engine.py        # deterministic PDP with escalation lattice
-│   ├── approval_manager.py     # HMAC fingerprint, TTL, conditional transitions
-│   ├── audit_logger.py         # append-only/redacted structured events
-│   └── serializers.py          # stable API/dashboard JSON shapes
+│   ├── dlp.py                  # content-level DLP scanner for outbound email
+│   ├── task_context.py         # server-managed task provenance
+│   ├── rate_limit.py           # sliding-window login/API rate limiting
+│   ├── approval_manager.py     # HMAC fingerprint over snapshot, TTL, conditional transitions
+│   ├── state_history.py        # HMAC-protected tool-request state transitions
+│   ├── audit_logger.py         # append-only/recursively redacted structured events
+│   └── serializers.py          # stable API/dashboard JSON shapes (batched)
 ├── database/
-│   ├── models.py               # 7 core tables + sessions/users
-│   ├── db.py                   # SQLite engine, WAL, append-only triggers
+│   ├── models.py               # core tables, sessions, task contexts, state history
+│   ├── db.py                   # SQLite engine, WAL, append-only/immutability triggers
 │   ├── schemas.py              # strict pydantic request models
 │   └── bootstrap.py            # seed agents, humans, mock world
-├── tools/                      # in-memory simulated email/files/docs/CRM
+├── tools/                      # in-memory simulated email/files/docs/CRM with conflict checks
 ├── dashboard/                  # index.html, style.css, script.js (strict CSP)
-├── tests/                      # 106 tests, including 18 labelled attacks
+├── tests/                      # 157 tests, including 18 labelled attacks and 8 Playwright tests
 ├── scripts/
 │   ├── bootstrap_env.py        # generate local .env
 │   └── demo_scenario.py        # 12-step attack + legitimate workflow demo
-└── docs/                       # architecture, threat model, API, testing, etc.
+├── requirements.txt            # pinned runtime deps (FastAPI 0.124.4, Starlette 0.49.3)
+├── requirements-dev.txt        # pytest, httpx, playwright, ruff
+├── requirements.lock.txt       # frozen tested environment
+└── docs/                       # architecture, threat model, API, audits, testing, etc.
 ```
 
 ## Documentation
@@ -255,7 +277,9 @@ security-bouncer/
 - [Threat model](docs/threat_model.md) – assets, trust boundaries, 10+ abuse cases, residual risk
 - [API guide](docs/api.md) – authentication, endpoints, PowerShell/curl examples, error codes
 - [Database](docs/database.md) – schema, ER diagram, triggers, integrity, useful queries
-- [Security testing report](docs/security_testing_report.md) – 18 tests, real results, browser checks
+- [Security testing report](docs/security_testing_report.md) – 18 labelled tests, suite breakdown, demo output
+- [Upgrade audit report](docs/upgrade_audit_report.md) – final PASS/PARTIAL/FAIL matrix for all upgrade prompts
+- [Dependency upgrade report](docs/dependency_upgrade_report.md) – Starlette CVE-2025-62727 fix, pins and remaining advisories
 - [Demo guide](docs/demo.md) – attack walkthrough, dashboard tour, reset instructions
 - [Limitations](docs/limitations.md) – what this does **not** protect against
 - [Interview guide](docs/interview_guide.md) – résumé bullets, 60-second pitch, Q&A
@@ -275,6 +299,6 @@ It can still be bypassed by a compromised gateway, a malicious database owner, a
 ## Résumé description
 
 > **Security Bouncer — Provenance-Aware Security Gateway for Multi-Agent AI**  
-> Built a FastAPI/SQLite security gateway that mediates every AI-agent tool call. Implemented trusted-boundary provenance tagging (`GREEN`/`RED`/`UNKNOWN`), artifact-level taint propagation with lineage, a deny-by-default policy engine combining RBAC and clearance ABAC, and HMAC-bound single-use human approvals. Designed an append-only audit trail with secret/content redaction and a strict-CSP operations dashboard. Validated with 106 automated tests, 18 labelled attack scenarios, a 12-step prompt-injection exfiltration simulation, and 53 real-browser checks.
+> Built a FastAPI/SQLite security gateway that mediates every AI-agent tool call. Implemented trusted-boundary provenance tagging (`GREEN`/`RED`/`UNKNOWN`), artifact-level taint propagation with lineage, a deny-by-default policy engine combining RBAC and clearance ABAC, and HMAC-bound single-use human approvals whose fingerprint covers a computed-SHA-256 target snapshot. Added pattern-based outbound DLP, server-managed task context, append-only audit/state-history triggers, body-size/rate-limit/security-header middleware and an async-safe SQLite WAL setup. Upgraded FastAPI/Starlette to close CVE-2025-62727. Validated with 157 automated tests (including 8 real-browser Playwright dashboard tests), 18 labelled attack scenarios and a 12-step prompt-injection exfiltration simulation.
 
 More detail and interview questions: [docs/interview_guide.md](docs/interview_guide.md).
