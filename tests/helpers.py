@@ -1,12 +1,14 @@
 """Test helpers that exercise the HTTP API exactly like real callers."""
 from __future__ import annotations
 
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from database.db import Database
 from database.models import Artifact
 from gatekeeper.config import Settings
 
@@ -217,3 +219,27 @@ def get_artifact(client: TestClient, artifact_id: str) -> Artifact | None:
 
 def database_session(client: TestClient) -> Session:
     return client.app.state.db.SessionLocal()
+
+
+@contextmanager
+def direct_sql_tampering(
+    client: TestClient,
+    triggers: tuple[str, ...] = ("tool_requests_core_immutable",),
+) -> Iterator[Session]:
+    """Yield a session with the named integrity triggers disabled for one scenario.
+
+    Integrity triggers are the first line of defence and block in-process
+    tampering. An attacker who already owns the SQLite file can drop them, so
+    tests for the second line of defence (HMAC fingerprint / content snapshot)
+    explicitly remove the relevant trigger and restore all of them afterwards.
+    This keeps production controls intact instead of weakening them for tests.
+    """
+    db = client.app.state.db
+    with db.engine.begin() as connection:
+        for name in triggers:
+            connection.execute(text(f"DROP TRIGGER IF EXISTS {name}"))
+    try:
+        yield database_session(client)
+    finally:
+        with db.engine.begin() as connection:
+            Database._install_triggers(connection)

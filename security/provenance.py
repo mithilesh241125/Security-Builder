@@ -7,7 +7,6 @@ from sqlalchemy.orm import Session, selectinload
 from database.db import utcnow
 from database.models import Agent, Artifact, ArtifactLineage, ProvenanceSource
 from security.origin_tagger import (
-    EMAIL_SOURCE_TYPES,
     RED,
     classify_source,
     validate_sensitivity,

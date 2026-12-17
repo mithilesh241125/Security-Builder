@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from database.models import (
@@ -95,6 +96,15 @@ def artifact_brief(artifact: Artifact) -> dict[str, Any]:
     }
 
 
+def _artifact_briefs(session: Session, artifact_ids: list[str]) -> list[dict[str, Any]]:
+    """Fetch many artifact briefs in one query, preserving the requested order."""
+    if not artifact_ids:
+        return []
+    rows = session.scalars(select(Artifact).where(Artifact.id.in_(artifact_ids))).all()
+    by_id = {row.id: row for row in rows}
+    return [artifact_brief(by_id[item]) for item in artifact_ids if item in by_id]
+
+
 def artifact_detail(session: Session, artifact: Artifact) -> dict[str, Any]:
     data = artifact_summary(artifact)
     data["content"] = artifact.content
@@ -108,12 +118,10 @@ def artifact_detail(session: Session, artifact: Artifact) -> dict[str, Any]:
 
     parent_ids = ProvenanceService.parent_ids(session, artifact.id)
     child_ids = ProvenanceService.child_ids(session, artifact.id)
-    parents = [session.get(Artifact, parent_id) for parent_id in parent_ids]
-    children = [session.get(Artifact, child_id) for child_id in child_ids]
     data["input_artifact_ids"] = parent_ids
     data["output_artifact_ids"] = child_ids
-    data["parents"] = [artifact_brief(item) for item in parents if item is not None]
-    data["children"] = [artifact_brief(item) for item in children if item is not None]
+    data["parents"] = _artifact_briefs(session, parent_ids)
+    data["children"] = _artifact_briefs(session, child_ids)
     return data
 
 
@@ -132,6 +140,78 @@ def approval_summary(approval: Approval) -> dict[str, Any]:
     }
 
 
+def request_summaries(
+    session: Session,
+    requests: list[ToolRequest],
+    *,
+    include_result: bool = True,
+    include_approval: bool = True,
+) -> list[dict[str, Any]]:
+    """Serialize many requests without per-row artifact/approval/agent queries.
+
+    The dashboard used to call ``request_summary`` in a loop, producing an
+    N+1 query pattern. This helper performs a fixed number of batched queries.
+    """
+    items = list(requests)
+    if not items:
+        return []
+
+    artifact_ids = list(dict.fromkeys(item for request in items for item in request.input_artifact_ids))
+    artifacts_by_id: dict[str, Artifact] = {}
+    if artifact_ids:
+        artifacts_by_id = {
+            row.id: row
+            for row in session.scalars(select(Artifact).where(Artifact.id.in_(artifact_ids))).all()
+        }
+
+    agent_ids = list({request.agent_id for request in items})
+    agents_by_id: dict[str, Agent] = {}
+    if agent_ids:
+        agents_by_id = {
+            row.id: row for row in session.scalars(select(Agent).where(Agent.id.in_(agent_ids))).all()
+        }
+
+    approvals_by_request: dict[str, Approval] = {}
+    if include_approval:
+        request_ids = [request.id for request in items]
+        for approval in session.scalars(
+            select(Approval).where(Approval.tool_request_id.in_(request_ids))
+        ).all():
+            approvals_by_request[approval.tool_request_id] = approval
+
+    summaries: list[dict[str, Any]] = []
+    for request in items:
+        artifacts = [
+            artifacts_by_id[item] for item in request.input_artifact_ids if item in artifacts_by_id
+        ]
+        agent = agents_by_id.get(request.agent_id)
+        approval = approvals_by_request.get(request.id)
+        summaries.append(
+            {
+                "id": request.id,
+                "agent_id": request.agent_id,
+                "agent_name": agent.name if agent is not None else None,
+                "task_id": request.task_id,
+                "tool_name": request.tool_name,
+                "parameters": request.parameters,
+                "input_artifact_ids": list(request.input_artifact_ids),
+                "input_artifacts": [artifact_brief(item) for item in artifacts],
+                "target_snapshot": list(request.target_snapshot or []),
+                "destination": {"type": request.destination_type, "target": request.destination},
+                "decision": request.policy_decision,
+                "status": request.status,
+                "reasons": list(request.reasons),
+                "risk_flags": list(request.risk_flags),
+                "result": request.result if include_result else None,
+                "created_at": iso(request.created_at),
+                "decided_at": iso(request.decided_at),
+                "executed_at": iso(request.executed_at),
+                "approval": approval_summary(approval) if approval is not None else None,
+            }
+        )
+    return summaries
+
+
 def request_summary(
     session: Session,
     request: ToolRequest,
@@ -139,31 +219,12 @@ def request_summary(
     include_result: bool = True,
     include_approval: bool = True,
 ) -> dict[str, Any]:
-    artifacts, _ = ProvenanceService.load_artifacts(session, list(request.input_artifact_ids))
-    approval = None
-    if include_approval:
-        approval = request.approval
-        if approval is None:
-            approval = session.query(Approval).filter(Approval.tool_request_id == request.id).one_or_none()
-    return {
-        "id": request.id,
-        "agent_id": request.agent_id,
-        "agent_name": request.agent.name if request.agent is not None else None,
-        "tool_name": request.tool_name,
-        "parameters": request.parameters,
-        "input_artifact_ids": list(request.input_artifact_ids),
-        "input_artifacts": [artifact_brief(item) for item in artifacts],
-        "destination": {"type": request.destination_type, "target": request.destination},
-        "decision": request.policy_decision,
-        "status": request.status,
-        "reasons": list(request.reasons),
-        "risk_flags": list(request.risk_flags),
-        "result": request.result if include_result else None,
-        "created_at": iso(request.created_at),
-        "decided_at": iso(request.decided_at),
-        "executed_at": iso(request.executed_at),
-        "approval": approval_summary(approval) if approval is not None else None,
-    }
+    return request_summaries(
+        session,
+        [request],
+        include_result=include_result,
+        include_approval=include_approval,
+    )[0]
 
 
 def audit_summary(entry: AuditLog) -> dict[str, Any]:
@@ -178,5 +239,9 @@ def audit_summary(entry: AuditLog) -> dict[str, Any]:
         "resource_type": entry.resource_type,
         "resource_id": entry.resource_id,
         "correlation_id": entry.correlation_id,
+        "request_id": getattr(entry, "request_id", None),
+        "client_ip": getattr(entry, "client_ip", None),
+        "artifact_ids": list(getattr(entry, "artifact_ids", None) or []),
+        "provenance_refs": list(getattr(entry, "provenance_refs", None) or []),
         "details": entry.details,
     }

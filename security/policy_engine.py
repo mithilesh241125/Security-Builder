@@ -126,6 +126,15 @@ class ArtifactFact:
 
 
 @dataclass(frozen=True)
+class DLPFindingFact:
+    rule_id: str
+    field: str
+    severity: str
+    decision: str
+    description: str = ""
+
+
+@dataclass(frozen=True)
 class EvaluationContext:
     agent: ActorFact
     tool_name: str
@@ -133,6 +142,16 @@ class EvaluationContext:
     destination: str | None = None
     artifacts: tuple[ArtifactFact, ...] = field(default_factory=tuple)
     unverified_inputs: bool = False
+    # Gateway-managed execution context. Agents cannot set these facts.
+    task_id: str | None = None
+    task_artifact_ids: tuple[str, ...] = field(default_factory=tuple)
+    declared_input_ids: tuple[str, ...] = field(default_factory=tuple)
+    gateway_provenance_ids: tuple[str, ...] = field(default_factory=tuple)
+    task_has_untrusted: bool = False
+    task_artifact_missing: bool = False
+    # Content-level DLP facts.
+    dlp_decision: str = "ALLOW"
+    dlp_findings: tuple[DLPFindingFact, ...] = field(default_factory=tuple)
 
 
 class PolicyEngine:
@@ -237,6 +256,43 @@ class PolicyEngine:
                 "insufficient_data_clearance",
                 "The agent's clearance is lower than the sensitivity of referenced data.",
             )
+
+        # 4b. Gateway-managed task context. These facts come from the server's
+        # artifact-access ledger, not from the agent's declared input list.
+        if ctx.task_artifact_missing:
+            flags.add("unverified_provenance")
+            escalate(
+                Decision.REQUIRE_APPROVAL,
+                "task_context_provenance_unknown",
+                "An artifact previously returned in this task can no longer be resolved; provenance is UNKNOWN.",
+            )
+        if ctx.task_has_untrusted:
+            untrusted_inputs = True
+            flags.add("task_context_tainted")
+            add_reason(
+                "task_context_tainted",
+                "This task previously retrieved untrusted content; the influence is preserved even when the agent omits it.",
+            )
+
+        # 4c. Content-level DLP findings. The scanner reports rule ids and
+        # fields only, never the matched secret.
+        if ctx.dlp_findings:
+            finding_summary = ", ".join(
+                sorted({f"{finding.rule_id}@{finding.field}" for finding in ctx.dlp_findings})
+            )
+            flags.update(f"dlp_{finding.rule_id}" for finding in ctx.dlp_findings)
+            if ctx.dlp_decision == "BLOCK":
+                escalate(
+                    Decision.BLOCK,
+                    "dlp_blocked",
+                    f"Content inspection blocked this request ({finding_summary}).",
+                )
+            elif ctx.dlp_decision == "REQUIRE_APPROVAL":
+                escalate(
+                    Decision.REQUIRE_APPROVAL,
+                    "dlp_requires_review",
+                    f"Content inspection requires human review ({finding_summary}).",
+                )
 
         # 5. Untrusted content must never lower a decision and may escalate it.
         #    Read-only tools may hand untrusted content back to the requesting

@@ -543,7 +543,7 @@ def run_demo(base_url: str, settings: Settings, app=None) -> None:
                 check(outbox[0]["recipient"] == "team@company.example", "Legitimate email recipient mismatch")
                 check(outbox[0]["simulated"] is True, "Email must be simulated")
                 check(all(mail["recipient"] != "attacker@example.com" for mail in outbox), "Attacker must have received nothing")
-                print(f"[OK] Reviewer approved exact request -> executed -> simulated outbox now has 1 message to team@company.example")
+                print("[OK] Reviewer approved exact request -> executed -> simulated outbox now has 1 message to team@company.example")
 
                 final = expect(reviewer.get("/api/v1/dashboard/overview"), 200, "final overview")
                 check(final["stats"]["simulated_emails_sent"] == 1, "Final sent count must be 1")

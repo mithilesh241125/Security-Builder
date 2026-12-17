@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session, selectinload
 from database.db import utcnow
 from database.models import Approval, HumanUser, ToolRequest
 from security.audit_logger import AuditLogger
+from security.state_history import StateHistoryService
 
 
 def new_approval_id() -> str:
@@ -31,21 +32,36 @@ def new_approval_id() -> str:
 
 
 class ApprovalManager:
-    def __init__(self, hmac_key: str, ttl_seconds: int, audit: AuditLogger) -> None:
+    def __init__(
+        self,
+        hmac_key: str,
+        ttl_seconds: int,
+        audit: AuditLogger,
+        state_history: StateHistoryService | None = None,
+    ) -> None:
         if len(hmac_key) < 32:
             raise ValueError("Approval HMAC key must be at least 32 characters")
         self._hmac_key = hmac_key.encode("utf-8")
         self.ttl_seconds = ttl_seconds
         self.audit = audit
+        self.state_history = state_history
 
     def compute_fingerprint(self, request: ToolRequest) -> str:
-        """Bind the approval to immutable request facts, including canonical parameters."""
+        """Bind the approval to immutable request facts and reviewed content hashes."""
         payload = {
             "tool_request_id": request.id,
             "agent_id": request.agent_id,
+            "task_id": request.task_id,
             "tool_name": request.tool_name,
             "parameters": request.parameters,
             "input_artifact_ids": sorted(set(request.input_artifact_ids)),
+            "target_snapshot": sorted(
+                (
+                    {"artifact_id": item.get("artifact_id"), "sha256": item.get("sha256")}
+                    for item in (request.target_snapshot or [])
+                ),
+                key=lambda item: (item["artifact_id"] or "", item["sha256"] or ""),
+            ),
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hmac.new(self._hmac_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -99,7 +115,18 @@ class ApprovalManager:
         expired: list[Approval] = []
         for approval in overdue:
             if self.transition(session, approval, "EXPIRED", now=now):
-                approval.tool_request.status = "expired"
+                if self.state_history is not None:
+                    self.state_history.record(
+                        session,
+                        approval.tool_request,
+                        to_status="expired",
+                        actor_type="system",
+                        actor_id="gateway",
+                        reason="approval_expiry_sweep",
+                        now=now,
+                    )
+                else:  # pragma: no cover - defensive fallback
+                    approval.tool_request.status = "expired"
                 approval.tool_request.decided_at = now
                 self.audit.log(
                     session,
@@ -111,6 +138,7 @@ class ApprovalManager:
                     resource_type="approval",
                     resource_id=approval.id,
                     correlation_id=approval.tool_request_id,
+                    request_id=approval.tool_request_id,
                     details={"tool_name": approval.tool_request.tool_name, "reason": "expiry_sweep"},
                 )
                 expired.append(approval)

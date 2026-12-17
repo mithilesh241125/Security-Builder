@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+
+from main import create_app
+from tests.conftest import build_settings
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -15,7 +20,7 @@ def test_health_endpoint(client):
     assert response.json() == {"status": "ok", "service": "security-bouncer"}
 
 
-def test_required_api_routes_are_registered(client):
+def test_required_api_routes_are_registered(client, settings, tmp_path):
     app = client.app
     routes = {
         (method, route.path)
@@ -36,11 +41,21 @@ def test_required_api_routes_are_registered(client):
     }
     assert required <= routes
 
-    schema = client.get("/openapi.json")
-    assert schema.status_code == 200
-    paths = schema.json()["paths"]
-    for _method, path in required:
-        assert path in paths, path
+    # API documentation is disabled by default and must not leak the schema.
+    assert client.get("/openapi.json").status_code == 404
+    assert client.get("/docs").status_code == 404
+
+    # Operators may opt in explicitly with BOUNCER_ENABLE_DOCS=true.
+    docs_settings = replace(
+        build_settings(tmp_path, enable_docs=True),
+        database_url=f"sqlite:///{(tmp_path / 'docs.db').as_posix()}",
+    )
+    with TestClient(create_app(docs_settings)) as docs_client:
+        schema = docs_client.get("/openapi.json")
+        assert schema.status_code == 200
+        paths = schema.json()["paths"]
+        for _method, path in required:
+            assert path in paths, path
 
 
 def test_dashboard_shell_and_security_headers(client):
@@ -309,11 +324,9 @@ def test_audit_log_api_filters_and_pagination_bounds(client, api):
     assert len(executed) == 1
     assert executed[0]["outcome"] == "SUCCESS"
     assert executed[0]["actor_id"] == "assistant_1"
-    assert executed[0]["details"] == {
-        "tool_name": "search_documents",
-        "status": None,
-        "output_artifact_id": search["result"]["output_artifact_id"],
-    }
+    assert executed[0]["details"]["tool_name"] == "search_documents"
+    assert executed[0]["details"]["status"] is None
+    assert executed[0]["details"]["output_artifact_id"] == search["result"]["output_artifact_id"]
 
     all_logs = client.get("/api/v1/audit-logs?limit=1000").json()["logs"]
     timestamps = [item["timestamp"] for item in all_logs]

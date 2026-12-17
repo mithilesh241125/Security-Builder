@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from database.db import utcnow
 from database.models import Agent, Approval, AuditLog, ToolRequest
 from main import create_app
-from sqlalchemy import select
-from tests.helpers import Api, database_session
+from tests.helpers import Api, database_session, direct_sql_tampering
 
 
 def _outbox(client) -> list[dict]:
@@ -193,8 +195,9 @@ def test_modified_request_is_invalidated_by_approval_fingerprint(client, api):
     pending = api.pending_send(recipient="ok@example.test", input_ids=[])
     approval_id = pending["approval"]["id"]
 
-    # Simulate an attacker with direct SQLite access changing the reviewed action.
-    with database_session(client) as session:
+    # Simulate an attacker with direct SQLite access (including trigger removal)
+    # changing the reviewed action after the approval was created.
+    with direct_sql_tampering(client) as session:
         request = session.get(ToolRequest, pending["id"])
         request.parameters = {**request.parameters, "recipient": "attacker@evil.test"}
         session.commit()
@@ -209,6 +212,23 @@ def test_modified_request_is_invalidated_by_approval_fingerprint(client, api):
 
     # Neither retrying nor denying can resurrect an invalidated approval.
     assert api.decide(approval_id, "DENY").status_code == 409
+    assert _outbox(client) == []
+
+
+def test_request_core_fields_cannot_be_updated_in_process(client, api):
+    """The database trigger blocks tampering even without the HMAC layer."""
+    pending = api.pending_send(recipient="ok@example.test", input_ids=[])
+    with database_session(client) as session:
+        request = session.get(ToolRequest, pending["id"])
+        request.parameters = {**request.parameters, "recipient": "attacker@evil.test"}
+        with pytest.raises(IntegrityError) as excinfo:
+            session.commit()
+        session.rollback()
+    assert "immutable" in str(excinfo.value)
+
+    stored = _get_request(client, pending["id"])
+    assert stored.parameters["recipient"] == "ok@example.test"
+    assert stored.status == "pending_approval"
     assert _outbox(client) == []
 
 

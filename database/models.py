@@ -72,6 +72,44 @@ class HumanSession(Base):
     user: Mapped[HumanUser] = relationship(back_populates="sessions")
 
 
+class TaskContext(Base):
+    """Server-managed execution context for one agent task.
+
+    The gateway issues the opaque identifier. Agents may pass it back on later
+    calls, but they cannot choose its value or erase the artifacts the gateway
+    recorded against it.
+    """
+
+    __tablename__ = "task_contexts"
+    __table_args__ = (Index("ix_task_contexts_owner", "owner_agent_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    owner_agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), nullable=False, index=True)
+    label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class TaskArtifactAccess(Base):
+    """Append-only record of an artifact returned into a task context."""
+
+    __tablename__ = "task_artifact_access"
+    __table_args__ = (
+        UniqueConstraint("task_id", "artifact_id", "operation", name="uq_task_artifact_operation"),
+        Index("ix_task_artifact_task", "task_id"),
+        Index("ix_task_artifact_artifact", "artifact_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("task_contexts.id"), nullable=False)
+    artifact_id: Mapped[str] = mapped_column(ForeignKey("artifacts.id"), nullable=False)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), nullable=False)
+    operation: Mapped[str] = mapped_column(String(60), nullable=False)
+    accessed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
 class ProvenanceSource(Base):
     """A verified ingestion event performed by a trusted gateway adapter."""
 
@@ -144,9 +182,12 @@ class ToolRequest(Base):
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), nullable=False, index=True)
+    task_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     tool_name: Mapped[str] = mapped_column(String(60), nullable=False)
     parameters: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     input_artifact_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    # Immutable snapshot of the exact reviewed targets (artifact id + SHA-256).
+    target_snapshot: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     destination: Mapped[str | None] = mapped_column(String(300), nullable=True)
     destination_type: Mapped[str] = mapped_column(String(30), nullable=False, default="unknown")
     policy_decision: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -200,4 +241,36 @@ class AuditLog(Base):
     resource_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
     resource_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     correlation_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    client_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provenance_refs: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    artifact_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class ToolRequestStateTransition(Base):
+    """Immutable event history for every ToolRequest state transition.
+
+    The tool_requests row still needs legitimate status updates, so it cannot
+    be globally append-only. This table records each transition and is itself
+    protected by append-only triggers.
+    """
+
+    __tablename__ = "tool_request_state_transitions"
+    __table_args__ = (
+        Index("ix_tool_request_transition_request", "tool_request_id", "id"),
+        Index("ix_tool_request_transition_time", "occurred_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tool_request_id: Mapped[str] = mapped_column(ForeignKey("tool_requests.id"), nullable=False)
+    from_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    to_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    actor_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    # HMAC-SHA256 over the transition facts. Combined with append-only triggers
+    # this detects both row edits and history truncation by a DB-level attacker.
+    integrity: Mapped[str] = mapped_column(String(64), nullable=False, default="")

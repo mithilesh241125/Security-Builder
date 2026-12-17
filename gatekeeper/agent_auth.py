@@ -23,7 +23,7 @@ from typing import Callable
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from database.db import utcnow
@@ -71,12 +71,19 @@ def verify_password(password: str, encoded: str) -> bool:
         if prefix != PBKDF2_PREFIX:
             return False
         iterations = int(iterations_raw)
+        if iterations < 1_000 or iterations > 10_000_000:
+            return False
         salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
         expected = base64.urlsafe_b64decode(digest_b64.encode("ascii"))
         actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
         return hmac.compare_digest(actual, expected)
     except Exception:
         return False
+
+
+# Performs the same PBKDF2 work for unknown/inactive users so login timing does
+# not reveal whether an account exists. The value itself is never accepted.
+_DUMMY_PASSWORD_HASH = hash_password("dummy-password-for-timing-only", 120_000)
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +184,48 @@ def seed_identities(session: Session, settings: Settings) -> None:
                     is_active=True,
                 )
             )
+            continue
+        # Credential rotation: if the configured password no longer verifies,
+        # replace the hash and revoke that user's live sessions. The old
+        # password cannot be recovered from the stored hash.
+        if not verify_password(password, existing.password_hash):
+            existing.password_hash = hash_password(password, settings.password_iterations)
+            existing.display_name = display_name
+            existing.role = role
+            session.execute(
+                update(HumanSession)
+                .where(HumanSession.user_id == existing.id, HumanSession.revoked_at.is_(None))
+                .values(revoked_at=utcnow())
+            )
+            logger.warning("Rotated dashboard credential for user %s and revoked its sessions", username)
     session.commit()
+
+
+def cleanup_sessions(session: Session, retention_days: int) -> int:
+    """Revoke expired sessions and purge old revoked rows.
+
+    Only security metadata is deleted; audit events are append-only and are not
+    touched. Returns the number of rows removed.
+    """
+    now = utcnow()
+    session.execute(
+        update(HumanSession)
+        .where(HumanSession.expires_at <= now, HumanSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    cutoff = now - timedelta(days=retention_days)
+    stale = list(
+        session.scalars(
+            select(HumanSession).where(
+                HumanSession.revoked_at.is_not(None),
+                HumanSession.revoked_at <= cutoff,
+            )
+        ).all()
+    )
+    for record in stale:
+        session.delete(record)
+    session.commit()
+    return len(stale)
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +270,15 @@ def get_current_agent(
     if not agent.is_active:
         logger.warning("Rejected disabled agent: %s", agent.id)
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agent identity is disabled")
-    agent.last_seen_at = utcnow()
-    session.commit()
+    throttle = request.app.state.settings.agent_last_seen_throttle_seconds
+    now = utcnow()
+    if (
+        agent.last_seen_at is None
+        or throttle <= 0
+        or (now - agent.last_seen_at).total_seconds() >= throttle
+    ):
+        agent.last_seen_at = now
+        session.commit()
     return agent
 
 
@@ -261,7 +316,11 @@ def create_human_session(session: Session, user: HumanUser, ttl_seconds: int) ->
 
 def authenticate_human(session: Session, username: str, password: str) -> HumanUser | None:
     user = session.scalar(select(HumanUser).where(HumanUser.username == username))
-    if user is None or not user.is_active:
+    if user is None:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
+        return None
+    if not user.is_active:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
         return None
     if not verify_password(password, user.password_hash):
         return None

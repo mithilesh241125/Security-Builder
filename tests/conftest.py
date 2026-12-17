@@ -36,6 +36,13 @@ def build_settings(tmp_path: Path, **overrides) -> Settings:
         approval_ttl_seconds=900,
         session_cookie_secure=False,
         password_iterations=1000,
+        # Individual tests create many sessions/requests; rate limiting is
+        # exercised explicitly with low limits in test_hardening.py.
+        login_rate_limit_attempts=10_000,
+        login_rate_limit_window_seconds=60,
+        api_rate_limit_requests=1_000_000,
+        api_rate_limit_window_seconds=60,
+        agent_last_seen_throttle_seconds=0,
     )
     values.update(overrides)
     return Settings(**values)

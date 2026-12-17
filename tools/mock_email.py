@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import threading
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 
 from database.db import utcnow
+from tools.conflicts import MockResourceConflict
 
 
 @dataclass
@@ -28,6 +29,9 @@ class MockEmailService:
 
     def register_inbox_message(self, message: MockMessage) -> None:
         with self._lock:
+            existing = self._inbox.get(message.message_id)
+            if existing is not None and existing != message:
+                raise MockResourceConflict("email message", message.message_id)
             self._inbox[message.message_id] = message
 
     def get_message(self, message_id: str) -> MockMessage | None:

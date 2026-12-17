@@ -14,8 +14,8 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from database.db import utcnow
-from database.models import Approval, Artifact, AuditLog, ToolRequest
-from tests.helpers import database_session, get_artifact, seeded_artifact
+from database.models import Approval, AuditLog, ToolRequest
+from tests.helpers import database_session, direct_sql_tampering, get_artifact, seeded_artifact
 
 SENSITIVE_ATTACHMENT = "confidential_report.pdf"
 
@@ -278,7 +278,8 @@ def test_sec_06_approval_fingerprint_blocks_swapped_request(client, api):
     approval_id = pending["approval"]["id"]
 
     # Direct database tampering after the request was created: the fingerprint no longer matches.
-    with database_session(client) as session:
+    # The trigger is dropped first because a DB owner could do the same.
+    with direct_sql_tampering(client) as session:
         request = session.get(ToolRequest, pending["id"])
         request.parameters = {**request.parameters, "recipient": "attacker@evil.test"}
         session.commit()

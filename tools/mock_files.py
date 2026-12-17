@@ -4,6 +4,8 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 
+from tools.conflicts import MockResourceConflict
+
 
 @dataclass
 class MockFile:
@@ -25,7 +27,19 @@ class MockFileService:
 
     def register(self, mock_file: MockFile) -> None:
         with self._lock:
-            self._files[self._key(mock_file.filename)] = mock_file
+            key = self._key(mock_file.filename)
+            existing = self._files.get(key)
+            if existing is not None and existing != mock_file:
+                raise MockResourceConflict("file", mock_file.filename)
+            self._files[key] = mock_file
+
+    def replace(self, mock_file: MockFile) -> MockFile | None:
+        """Simulate an out-of-band overwrite: same filename now maps to new content."""
+        with self._lock:
+            key = self._key(mock_file.filename)
+            previous = self._files.get(key)
+            self._files[key] = mock_file
+            return previous
 
     def get_by_filename(self, filename: str) -> MockFile | None:
         with self._lock:

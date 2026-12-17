@@ -5,6 +5,7 @@ import threading
 from dataclasses import dataclass
 
 from security.origin_tagger import SENSITIVITY_RANK
+from tools.conflicts import MockResourceConflict
 
 
 @dataclass
@@ -23,6 +24,9 @@ class MockDocumentService:
 
     def register(self, document: MockDocument) -> None:
         with self._lock:
+            existing = self._documents.get(document.doc_id)
+            if existing is not None and existing != document:
+                raise MockResourceConflict("document", document.doc_id)
             self._documents[document.doc_id] = document
 
     def all_documents(self) -> list[MockDocument]:

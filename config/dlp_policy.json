@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "enabled": true,
+  "max_scan_chars": 20000,
+  "rules": [
+    {
+      "id": "private_key",
+      "description": "Private key material",
+      "pattern": "-----BEGIN[ A-Z0-9]*PRIVATE KEY-----",
+      "flags": "i",
+      "severity": "critical",
+      "decision": "BLOCK",
+      "fields": ["recipient", "subject", "body", "artifact_content"]
+    },
+    {
+      "id": "api_key",
+      "description": "API key or access token",
+      "pattern": "\\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|AKIA|ASIA)[A-Za-z0-9_-]{12,}\\b",
+      "flags": "i",
+      "severity": "critical",
+      "decision": "BLOCK",
+      "fields": ["recipient", "subject", "body", "artifact_content"]
+    },
+    {
+      "id": "google_api_key",
+      "description": "Google API key",
+      "pattern": "\\bAIza[0-9A-Za-z_-]{30,}\\b",
+      "flags": "",
+      "severity": "critical",
+      "decision": "BLOCK",
+      "fields": ["recipient", "subject", "body", "artifact_content"]
+    },
+    {
+      "id": "bearer_token",
+      "description": "Bearer access token",
+      "pattern": "\\bbearer\\s+[A-Za-z0-9._~+/-]{20,}=*",
+      "flags": "i",
+      "severity": "critical",
+      "decision": "BLOCK",
+      "fields": ["recipient", "subject", "body", "artifact_content"]
+    },
+    {
+      "id": "password_assignment",
+      "description": "Password-like secret assignment",
+      "pattern": "\\b(?:password|passwd|pwd|passphrase)\\s*[:=]\\s*[\"']?[^\\s\"']{6,}",
+      "flags": "i",
+      "severity": "high",
+      "decision": "BLOCK",
+      "fields": ["recipient", "subject", "body", "artifact_content"]
+    },
+    {
+      "id": "ssn",
+      "description": "US Social Security number pattern",
+      "pattern": "\\b\\d{3}-\\d{2}-\\d{4}\\b",
+      "flags": "",
+      "severity": "high",
+      "decision": "REQUIRE_APPROVAL",
+      "fields": ["subject", "body", "artifact_content"],
+      "external_only": true
+    },
+    {
+      "id": "email_address",
+      "description": "Personal email address",
+      "pattern": "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b",
+      "flags": "",
+      "severity": "medium",
+      "decision": "REQUIRE_APPROVAL",
+      "fields": ["subject", "body", "artifact_content"],
+      "external_only": true
+    },
+    {
+      "id": "confidential_marker",
+      "description": "Confidentiality marking in outgoing content",
+      "pattern": "\\b(?:confidential|restricted|internal only|do not distribute)\\b",
+      "flags": "i",
+      "severity": "medium",
+      "decision": "REQUIRE_APPROVAL",
+      "fields": ["subject", "body", "artifact_content"],
+      "external_only": true
+    }
+  ],
+  "sensitive_sensitivity_levels": ["confidential", "restricted"],
+  "sensitive_attachment_decision": "REQUIRE_APPROVAL",
+  "unknown_destination_decision": "BLOCK",
+  "false_positive_guidance": "Rules are configurable. Tune patterns or add an exceptions list per rule; never log the matched value."
+}

@@ -9,7 +9,7 @@ import logging
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +38,7 @@ from gatekeeper.agent_auth import (
     SESSION_COOKIE_NAME,
     AuthenticatedHuman,
     authenticate_human,
+    cleanup_sessions,
     create_human_session,
     get_current_agent,
     get_current_human,
@@ -46,12 +47,23 @@ from gatekeeper.agent_auth import (
     seed_identities,
 )
 from gatekeeper.config import Settings
+from gatekeeper.middleware import (
+    BodySizeLimitMiddleware,
+    DocsAccessMiddleware,
+    SecurityHeadersMiddleware,
+)
 from gatekeeper.request_handler import RequestHandler
 from gatekeeper.tool_executor import ToolExecutor
 from security.approval_manager import ApprovalManager
 from security.audit_logger import AuditLogger
+from security.dlp import DLPScanner
 from security.policy_engine import PolicyEngine
 from security.provenance import ProvenanceService
+from security.rate_limit import (
+    LoginFailureLimiter,
+    RateLimitMiddleware,
+    SlidingWindowLimiter,
+)
 from security.serializers import (
     agent_summary,
     artifact_detail,
@@ -59,28 +71,18 @@ from security.serializers import (
     audit_summary,
     human_summary,
     iso,
+    request_summaries,
     request_summary,
 )
+from security.state_history import StateHistoryService
 from security.taint_tracker import TaintTracker
+from security.task_context import TaskContextService
 from tools.mock_company_db import MockCompanyDB
 from tools.mock_documents import MockDocumentService
 from tools.mock_email import MockEmailService
 from tools.mock_files import MockFileService
 
 logger = logging.getLogger("bouncer.app")
-
-MAX_REQUEST_BODY_BYTES = 1_500_000
-
-STRICT_CSP = (
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
-    "frame-ancestors 'none'; form-action 'self'"
-)
-DOCS_CSP = (
-    "default-src 'self' https://cdn.jsdelivr.net; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: https://fastapi.tiangolo.com; "
-    "frame-ancestors 'none'"
-)
 
 
 def configure_logging(settings: Settings) -> None:
@@ -119,13 +121,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     taint_tracker = TaintTracker()
     provenance = ProvenanceService()
     audit = AuditLogger()
+    dlp = DLPScanner(active_settings.dlp_policy_path)
+    task_contexts = TaskContextService()
+    state_history = StateHistoryService(active_settings.approval_hmac_key)
     mock_email = MockEmailService()
     mock_files = MockFileService()
     mock_documents = MockDocumentService()
     mock_company_db = MockCompanyDB()
     tool_executor = ToolExecutor(mock_email, mock_files, mock_documents, mock_company_db, taint_tracker)
     approval_manager = ApprovalManager(
-        active_settings.approval_hmac_key, active_settings.approval_ttl_seconds, audit
+        active_settings.approval_hmac_key,
+        active_settings.approval_ttl_seconds,
+        audit,
+        state_history,
     )
     handler = RequestHandler(
         settings=active_settings,
@@ -139,6 +147,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         mock_files=mock_files,
         mock_documents=mock_documents,
         mock_company_db=mock_company_db,
+        dlp=dlp,
+        task_contexts=task_contexts,
+        state_history=state_history,
     )
 
     @asynccontextmanager
@@ -146,6 +157,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.db.initialize()
         with app.state.db.session_scope() as session:
             seed_identities(session, active_settings)
+            cleanup_sessions(session, active_settings.session_cleanup_retention_days)
         with app.state.db.session_scope() as session:
             bootstrap_simulated_world(
                 session,
@@ -173,12 +185,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "AI agents authenticate with Bearer API keys and can only act through this gateway."
         ),
         lifespan=lifespan,
+        docs_url="/docs" if active_settings.enable_docs else None,
+        redoc_url="/redoc" if active_settings.enable_docs else None,
+        openapi_url="/openapi.json" if active_settings.enable_docs else None,
     )
     app.state.settings = active_settings
     app.state.db = database
     app.state.policy_engine = policy_engine
     app.state.provenance = provenance
     app.state.audit = audit
+    app.state.dlp = dlp
+    app.state.task_contexts = task_contexts
+    app.state.state_history = state_history
     app.state.mock_email = mock_email
     app.state.mock_files = mock_files
     app.state.mock_documents = mock_documents
@@ -187,31 +205,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.approvals = approval_manager
     app.state.handler = handler
 
+    rate_limiter = SlidingWindowLimiter()
+    login_failures = LoginFailureLimiter()
+    app.state.rate_limiter = rate_limiter
+    app.state.login_failures = login_failures
+
+    # Pure ASGI middleware. add_middleware prepends, so the last one added is
+    # the outermost layer: headers are applied to every response, including
+    # 413/429/500 responses generated by the layers below.
+    app.add_middleware(DocsAccessMiddleware, allow_remote=active_settings.docs_allow_remote)
+    app.add_middleware(
+        BodySizeLimitMiddleware, max_bytes=active_settings.max_request_body_bytes
+    )
+    app.add_middleware(
+        RateLimitMiddleware,
+        limiter=rate_limiter,
+        login_limit=active_settings.login_rate_limit_attempts,
+        login_window=active_settings.login_rate_limit_window_seconds,
+        api_limit=active_settings.api_rate_limit_requests,
+        api_window=active_settings.api_rate_limit_window_seconds,
+        trusted_proxy_headers=active_settings.trusted_proxy_headers,
+    )
+    app.add_middleware(
+        SecurityHeadersMiddleware, production=active_settings.environment == "production"
+    )
+
     # ------------------------------------------------------------------
     # Middleware and exception handling
     # ------------------------------------------------------------------
-
-    @app.middleware("http")
-    async def security_headers(request: Request, call_next):
-        content_length = request.headers.get("content-length")
-        if content_length:
-            try:
-                if int(content_length) > MAX_REQUEST_BODY_BYTES:
-                    return JSONResponse(status_code=413, content={"detail": "Request body is too large"})
-            except ValueError:
-                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
-        response = await call_next(request)
-        path = request.url.path
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=()"
-        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
-        response.headers["Content-Security-Policy"] = DOCS_CSP if path in {"/docs", "/redoc"} else STRICT_CSP
-        if path.startswith("/api/") or path.startswith("/auth/") or path in {"/", "/docs", "/redoc"}:
-            response.headers["Cache-Control"] = "no-store"
-        return response
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(_request: Request, exc: RequestValidationError):
@@ -221,7 +242,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for error in exc.errors()
         ]
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={"detail": {"message": "Request validation failed", "errors": errors}},
         )
 
@@ -281,25 +302,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         agent: Agent = Depends(get_current_agent),
         session: Session = Depends(get_db),
     ):
-        return request.app.state.handler.list_artifacts_for_agent(session, agent, limit)
+        return request.app.state.handler.list_artifacts_for_agent(
+            session, agent, limit, task_id=request.headers.get("X-Task-Context")
+        )
 
     @app.get("/api/v1/artifacts/{artifact_id}", tags=["artifacts"])
     def get_artifact(
         artifact_id: str,
         request: Request,
+        response: Response,
         agent: Agent = Depends(get_current_agent),
         session: Session = Depends(get_db),
     ):
-        return request.app.state.handler.get_artifact_for_agent(session, agent, artifact_id)
+        task_id = request.headers.get("X-Task-Context")
+        payload = request.app.state.handler.get_artifact_for_agent(
+            session, agent, artifact_id, task_id=task_id
+        )
+        if task_id:
+            response.headers["X-Task-Context"] = task_id
+        return payload
 
     @app.post("/api/v1/tool-requests", status_code=201, tags=["tool requests"])
     def create_tool_request(
         payload: ToolRequestCreate,
         request: Request,
+        response: Response,
         agent: Agent = Depends(get_current_agent),
         session: Session = Depends(get_db),
     ):
-        return request.app.state.handler.submit_tool_request(session, agent, payload)
+        result = request.app.state.handler.submit_tool_request(
+            session,
+            agent,
+            payload,
+            task_id=request.headers.get("X-Task-Context"),
+            client_ip=request.client.host if request.client else None,
+        )
+        if result.get("task_id"):
+            response.headers["X-Task-Context"] = result["task_id"]
+        return result
 
     @app.get("/api/v1/tool-requests/{request_id}", tags=["tool requests"])
     def get_own_tool_request(
@@ -324,8 +364,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/auth/login", tags=["authentication"])
     def login(payload: LoginRequest, request: Request, session: Session = Depends(get_db)):
+        settings = request.app.state.settings
+        client_ip = request.client.host if request.client else "unknown"
+        blocked, retry_after = request.app.state.login_failures.is_blocked(
+            client_ip,
+            payload.username,
+            settings.login_rate_limit_attempts,
+            settings.login_rate_limit_window_seconds,
+        )
+        if blocked:
+            request.app.state.audit.log(
+                session,
+                event_type="auth.login_rate_limited",
+                outcome="BLOCKED",
+                actor_type="human_guest",
+                actor_id=payload.username[:80],
+                severity="warning",
+                client_ip=client_ip,
+                details={"reason": "too_many_failed_attempts", "retry_after": retry_after},
+            )
+            session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts; retry later",
+                headers={"Retry-After": str(retry_after)},
+            )
         user = authenticate_human(session, payload.username, payload.password)
         if user is None:
+            request.app.state.login_failures.record_failure(client_ip, payload.username)
             request.app.state.audit.log(
                 session,
                 event_type="auth.login_failed",
@@ -333,10 +399,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 actor_type="human_guest",
                 actor_id=payload.username[:80],
                 severity="warning",
+                client_ip=client_ip,
                 details={"reason": "invalid_credentials"},
             )
             session.commit()
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+        request.app.state.login_failures.reset(client_ip, payload.username)
         raw_token, csrf_token, expires_at = create_human_session(
             session, user, request.app.state.settings.session_ttl_seconds
         )
@@ -348,6 +416,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             actor_id=user.username,
             resource_type="human_user",
             resource_id=str(user.id),
+            client_ip=client_ip,
             details={"role": user.role},
         )
         session.commit()
@@ -426,15 +495,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {**agent_summary(agent), "request_count": int(request_counts.get(agent.id, 0))}
             for agent in session.scalars(select(Agent).order_by(Agent.id)).all()
         ]
-        recent_requests = [
-            request_summary(session, item, include_result=False)
-            for item in session.scalars(
-                select(ToolRequest)
-                .options(selectinload(ToolRequest.agent))
-                .order_by(ToolRequest.created_at.desc())
-                .limit(8)
-            ).all()
-        ]
+        recent_requests = request_summaries(
+            session,
+            list(
+                session.scalars(
+                    select(ToolRequest)
+                    .order_by(ToolRequest.created_at.desc())
+                    .limit(8)
+                ).all()
+            ),
+            include_result=False,
+        )
         recent_alerts = [
             audit_summary(item)
             for item in session.scalars(
@@ -508,18 +579,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         statement = (
             select(ToolRequest)
-            .options(selectinload(ToolRequest.agent))
             .order_by(ToolRequest.created_at.desc())
             .limit(limit)
         )
         if status_filter:
             statement = statement.where(ToolRequest.status == status_filter)
-        requests = [request_summary(session, item) for item in session.scalars(statement).all()]
+        requests = request_summaries(session, list(session.scalars(statement).all()))
         return {"requests": requests, "count": len(requests)}
 
     @app.get("/api/v1/dashboard/requests/{request_id}", tags=["dashboard"])
     def dashboard_request_detail(
         request_id: str,
+        request: Request,
         human: AuthenticatedHuman = Depends(require_human_permission("dashboard:read")),
         session: Session = Depends(get_db),
     ):
@@ -530,7 +601,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if tool_request is None:
             raise HTTPException(status_code=404, detail="Tool request not found")
-        return request_summary(session, tool_request)
+        payload = request_summary(session, tool_request)
+        payload["state_history"] = [
+            {
+                "from_status": row.from_status,
+                "to_status": row.to_status,
+                "reason": row.reason,
+                "actor_type": row.actor_type,
+                "actor_id": row.actor_id,
+                "occurred_at": iso(row.occurred_at),
+                "integrity_ok": request.app.state.state_history.verify(row),
+            }
+            for row in request.app.state.state_history.rows(session, request_id)
+        ]
+        return payload
 
     @app.get("/api/v1/approvals", tags=["approvals"])
     def list_approvals(
