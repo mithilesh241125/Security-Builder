@@ -33,6 +33,9 @@ from gatekeeper.config import Settings
 logger = logging.getLogger("bouncer.auth")
 
 SESSION_COOKIE_NAME = "bouncer_session"
+# Non-secret presence hint readable by the dashboard JS. It never authenticates
+# anything; it only lets the SPA skip probing /auth/me while signed out.
+SESSION_HINT_COOKIE_NAME = "bouncer_session_hint"
 PBKDF2_PREFIX = "pbkdf2_sha256"
 
 HUMAN_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {

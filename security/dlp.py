@@ -38,6 +38,7 @@ class DLPRule:
     decision: str
     fields: tuple[str, ...]
     external_only: bool = False
+    kind: str = "regex"
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,18 @@ def _luhn_valid(candidate: str) -> bool:
     return checksum % 10 == 0
 
 
-_CARD_CANDIDATE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
+ALLOWED_RULE_FIELDS = frozenset(
+    {"recipient", "subject", "body", "attachment_name", "attachment", "artifact_content"}
+)
+RULE_KINDS = frozenset({"regex", "luhn"})
+
+
+def _strip_allowlisted(text: str, allowlist: list[re.Pattern[str]]) -> str:
+    """Remove admin-configured false-positive patterns before a rule scans."""
+    cleaned = text
+    for pattern in allowlist:
+        cleaned = pattern.sub(" ", cleaned)
+    return cleaned
 
 
 class DLPScanner:
@@ -94,6 +106,7 @@ class DLPScanner:
         self.max_scan_chars = 20_000
         self.rules: list[DLPRule] = []
         self.compiled: dict[str, re.Pattern[str]] = {}
+        self.allowlists: dict[str, list[re.Pattern[str]]] = {}
         self.sensitive_levels = {"confidential", "restricted"}
         self.sensitive_attachment_decision = "REQUIRE_APPROVAL"
         self.unknown_destination_decision = "BLOCK"
@@ -107,6 +120,7 @@ class DLPScanner:
         instance.max_scan_chars = 0
         instance.rules = []
         instance.compiled = {}
+        instance.allowlists = {}
         instance.sensitive_levels = set()
         instance.sensitive_attachment_decision = "ALLOW"
         instance.unknown_destination_decision = "ALLOW"
@@ -139,37 +153,68 @@ class DLPScanner:
         rules = raw.get("rules")
         if not isinstance(rules, list) or not rules:
             raise DLPConfigurationError("DLP policy must contain at least one rule")
+        seen_ids: set[str] = set()
         for item in rules:
             if not isinstance(item, dict):
                 raise DLPConfigurationError("Each DLP rule must be an object")
             rule_id = str(item.get("id", "")).strip()
             pattern = str(item.get("pattern", ""))
             decision = str(item.get("decision", "REQUIRE_APPROVAL"))
+            flags = str(item.get("flags", ""))
+            kind = str(item.get("kind", "regex"))
             fields = tuple(item.get("fields", []))
             if not re.fullmatch(r"[a-z][a-z0-9_]{1,50}", rule_id):
                 raise DLPConfigurationError(f"Invalid DLP rule id: {rule_id!r}")
+            if rule_id in seen_ids:
+                raise DLPConfigurationError(f"Duplicate DLP rule id: {rule_id}")
+            seen_ids.add(rule_id)
+            if kind not in RULE_KINDS:
+                raise DLPConfigurationError(f"DLP rule {rule_id} has an unsupported kind: {kind!r}")
             if not pattern:
                 raise DLPConfigurationError(f"DLP rule {rule_id} has an empty pattern")
             if decision not in DECISION_RANK:
                 raise DLPConfigurationError(f"DLP rule {rule_id} has an unknown decision")
             if not fields:
                 raise DLPConfigurationError(f"DLP rule {rule_id} must target at least one field")
+            unknown_fields = sorted(set(fields) - ALLOWED_RULE_FIELDS)
+            if unknown_fields:
+                raise DLPConfigurationError(
+                    f"DLP rule {rule_id} targets unknown fields: {unknown_fields}"
+                )
+            regex_flags = re.IGNORECASE if "i" in flags else 0
             try:
-                compiled = re.compile(pattern, re.IGNORECASE if "i" in str(item.get("flags", "")) else 0)
+                compiled = re.compile(pattern, regex_flags)
             except re.error as exc:
                 raise DLPConfigurationError(f"DLP rule {rule_id} has an invalid pattern: {exc}") from exc
+            raw_allowlist = item.get("allowlist_patterns", [])
+            if not isinstance(raw_allowlist, list) or not all(
+                isinstance(entry, str) and entry for entry in raw_allowlist
+            ):
+                raise DLPConfigurationError(
+                    f"DLP rule {rule_id} allowlist_patterns must be a list of non-empty patterns"
+                )
+            allowlist: list[re.Pattern[str]] = []
+            for entry in raw_allowlist:
+                try:
+                    allowlist.append(re.compile(entry, regex_flags))
+                except re.error as exc:
+                    raise DLPConfigurationError(
+                        f"DLP rule {rule_id} has an invalid allowlist pattern: {exc}"
+                    ) from exc
             rule = DLPRule(
                 id=rule_id,
                 description=str(item.get("description", rule_id))[:200],
                 pattern=pattern,
-                flags=str(item.get("flags", "")),
+                flags=flags,
                 severity=str(item.get("severity", "medium"))[:20],
                 decision=decision,
                 fields=fields,
                 external_only=bool(item.get("external_only", False)),
+                kind=kind,
             )
             self.rules.append(rule)
             self.compiled[rule.id] = compiled
+            self.allowlists[rule.id] = allowlist
 
     def scan_email(
         self,
@@ -200,47 +245,35 @@ class DLPScanner:
         for rule in self.rules:
             if rule.external_only and recipient_internal:
                 continue
-            matched_fields: list[tuple[str, int]] = []
+            allowlist = self.allowlists.get(rule.id, [])
+            compiled = self.compiled[rule.id]
             for field_name, text in fields.items():
+                if not text:
+                    continue
                 if not any(
                     field_name == target
                     or (target == "artifact_content" and field_name.startswith("artifact_content:"))
                     for target in rule.fields
                 ):
                     continue
-                if not text:
-                    continue
-                count = len(self.compiled[rule.id].findall(text[: self.max_scan_chars]))
-                if count:
-                    matched_fields.append((field_name, count))
-            for field_name, count in matched_fields:
-                findings.append(
-                    DLPFinding(
-                        rule_id=rule.id,
-                        description=rule.description,
-                        field=field_name.split(":", 1)[0],
-                        severity=rule.severity,
-                        decision=rule.decision,
-                        count=count,
+                scannable = _strip_allowlisted(text[: self.max_scan_chars], allowlist)
+                if rule.kind == "luhn":
+                    count = sum(
+                        1 for candidate in compiled.findall(scannable) if _luhn_valid(candidate)
                     )
-                )
-
-        # Credit-card numbers are validated with Luhn to avoid flagging dates
-        # and order numbers. This runs only for configured body/subject fields.
-        for field_name in ("subject", "body"):
-            for candidate in _CARD_CANDIDATE.findall(fields.get(field_name, "")[: self.max_scan_chars]):
-                if _luhn_valid(candidate):
+                else:
+                    count = len(compiled.findall(scannable))
+                if count:
                     findings.append(
                         DLPFinding(
-                            rule_id="credit_card",
-                            description="Payment card number",
-                            field=field_name,
-                            severity="high",
-                            decision="BLOCK",
-                            count=1,
+                            rule_id=rule.id,
+                            description=rule.description,
+                            field=field_name.split(":", 1)[0],
+                            severity=rule.severity,
+                            decision=rule.decision,
+                            count=count,
                         )
                     )
-                    break
 
         # Attachment/document sensitivity is metadata-driven and independent of
         # the regex rules. It applies even when the content is not scanned.

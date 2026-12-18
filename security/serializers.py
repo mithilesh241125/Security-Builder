@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -25,6 +25,21 @@ def iso(value: datetime | None) -> str | None:
     if value is None:
         return None
     return value.isoformat(timespec="seconds") + "Z"
+
+
+def validation_error_payload(errors: Iterable[dict[str, Any]], message: str) -> dict[str, Any]:
+    """Build a 422 payload without ever echoing rejected input values."""
+    return {
+        "message": message,
+        "errors": [
+            {
+                "loc": list(error.get("loc", [])),
+                "msg": error.get("msg", "Invalid value"),
+                "type": error.get("type", "value_error"),
+            }
+            for error in errors
+        ],
+    }
 
 
 def agent_summary(agent: Agent) -> dict[str, Any]:

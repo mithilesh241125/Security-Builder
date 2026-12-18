@@ -34,6 +34,8 @@ SENSITIVE_KEY_PARTS = (
 MAX_STRING = 200
 MAX_LIST = 20
 MAX_LIST_STRING = 100
+MAX_DEPTH = 4
+MAX_DICT_KEYS = 30
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -41,28 +43,39 @@ def _is_sensitive_key(key: str) -> bool:
     return any(part in lowered for part in SENSITIVE_KEY_PARTS)
 
 
+def _sanitize(value: Any, *, depth: int = 0, string_limit: int = MAX_STRING) -> Any:
+    """Recursively redact sensitive keys and bound the size/shape of values.
+
+    Nested dictionaries and lists are preserved structurally so audit readers
+    can still see the shape of parameter metadata, while every nested sensitive
+    key is replaced with ``[redacted]`` and depth/length/size limits stop
+    unbounded input from being persisted.
+    """
+    if isinstance(value, str):
+        return value[:string_limit]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if depth >= MAX_DEPTH:
+        return "[truncated]"
+    if isinstance(value, dict):
+        safe: dict[str, Any] = {}
+        for key, item in list(value.items())[:MAX_DICT_KEYS]:
+            safe_key = str(key)[:60]
+            if _is_sensitive_key(safe_key):
+                safe[safe_key] = "[redacted]"
+            else:
+                item_limit = MAX_LIST_STRING if depth > 0 else MAX_STRING
+                safe[safe_key] = _sanitize(item, depth=depth + 1, string_limit=item_limit)
+        return safe
+    if isinstance(value, (list, tuple)):
+        item_limit = MAX_LIST_STRING if depth > 0 else MAX_STRING
+        return [_sanitize(item, depth=depth + 1, string_limit=item_limit) for item in list(value)[:MAX_LIST]]
+    return "[structured]"
+
+
 def _safe_details(details: dict[str, Any] | None) -> dict[str, Any]:
-    safe: dict[str, Any] = {}
-    for key, value in (details or {}).items():
-        if _is_sensitive_key(key):
-            safe[str(key)[:60]] = "[redacted]"
-        elif isinstance(value, str):
-            safe[str(key)[:60]] = value[:MAX_STRING]
-        elif isinstance(value, (int, float, bool)) or value is None:
-            safe[str(key)[:60]] = value
-        elif isinstance(value, (list, tuple)):
-            safe[str(key)[:60]] = [
-                item[:MAX_LIST_STRING] if isinstance(item, str) else item
-                for item in list(value)[:MAX_LIST]
-                if isinstance(item, (str, int, float, bool))
-            ]
-        elif isinstance(value, dict):
-            # Nested structures are opaque: keeping them could persist content
-            # under an innocuous key that the redaction list does not know about.
-            safe[str(key)[:60]] = "[structured]"
-        else:
-            safe[str(key)[:60]] = "[structured]"
-    return safe
+    sanitized = _sanitize(details or {}, depth=0)
+    return sanitized if isinstance(sanitized, dict) else {}
 
 
 def _safe_id_list(values: list[str] | tuple[str, ...] | None) -> list[str]:

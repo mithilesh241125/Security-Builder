@@ -127,21 +127,28 @@ class SecurityHeadersMiddleware:
 
         async def header_send(message):
             if message.get("type") == "http.response.start":
-                headers = dict(message.get("headers", []))
-                headers[b"x-content-type-options"] = b"nosniff"
-                headers[b"x-frame-options"] = b"DENY"
-                headers[b"referrer-policy"] = b"no-referrer"
-                headers[b"permissions-policy"] = b"geolocation=(), camera=(), microphone=()"
-                headers[b"cross-origin-opener-policy"] = b"same-origin"
-                headers[b"cross-origin-resource-policy"] = b"same-origin"
-                headers[b"content-security-policy"] = (
-                    DOCS_CSP if path in {"/docs", "/redoc"} else STRICT_CSP
-                ).encode("latin-1")
+                # Preserve repeated headers (notably multiple Set-Cookie values).
+                replacements: dict[bytes, bytes] = {
+                    b"x-content-type-options": b"nosniff",
+                    b"x-frame-options": b"DENY",
+                    b"referrer-policy": b"no-referrer",
+                    b"permissions-policy": b"geolocation=(), camera=(), microphone=()",
+                    b"cross-origin-opener-policy": b"same-origin",
+                    b"cross-origin-resource-policy": b"same-origin",
+                    b"content-security-policy": (
+                        DOCS_CSP if path in {"/docs", "/redoc"} else STRICT_CSP
+                    ).encode("latin-1"),
+                }
                 if path.startswith("/api/") or path.startswith("/auth/") or path in {"/", "/docs", "/redoc", "/openapi.json"}:
-                    headers[b"cache-control"] = b"no-store"
+                    replacements[b"cache-control"] = b"no-store"
                 if self.production:
-                    headers[b"strict-transport-security"] = b"max-age=31536000; includeSubDomains"
-                message = {**message, "headers": list(headers.items())}
+                    replacements[b"strict-transport-security"] = b"max-age=31536000; includeSubDomains"
+                preserved = [
+                    (key, value)
+                    for key, value in message.get("headers", [])
+                    if key.lower() not in replacements
+                ]
+                message = {**message, "headers": preserved + list(replacements.items())}
             await send(message)
 
         try:

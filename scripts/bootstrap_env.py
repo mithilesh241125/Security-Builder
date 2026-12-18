@@ -29,6 +29,7 @@ def generate() -> dict[str, str]:
         "BOUNCER_SESSION_TTL_SECONDS": "3600",
         "BOUNCER_APPROVAL_TTL_SECONDS": "900",
         "BOUNCER_SESSION_COOKIE_SECURE": "false",
+        # nosec B105 - PBKDF2 iteration count, not a secret credential.
         "BOUNCER_PASSWORD_ITERATIONS": "600000",
         "BOUNCER_ASSISTANT_1_KEY": "sb_agent1_" + secrets.token_urlsafe(36),
         "BOUNCER_ASSISTANT_2_KEY": "sb_agent2_" + secrets.token_urlsafe(36),

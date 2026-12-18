@@ -30,7 +30,7 @@ def client_identity(scope: dict, *, trusted_proxy_headers: bool) -> str:
                 first = forwarded.decode("latin-1").split(",", 1)[0].strip()
                 if first:
                     return first[:64]
-            except Exception:
+            except (AttributeError, UnicodeDecodeError):
                 pass
     client = scope.get("client")
     if client and client[0]:

@@ -77,10 +77,21 @@
       "decision": "REQUIRE_APPROVAL",
       "fields": ["subject", "body", "artifact_content"],
       "external_only": true
+    },
+    {
+      "id": "credit_card",
+      "description": "Payment card number (Luhn-validated)",
+      "kind": "luhn",
+      "pattern": "\\b(?:\\d[ -]?){13,19}\\b",
+      "flags": "",
+      "severity": "high",
+      "decision": "BLOCK",
+      "fields": ["subject", "body", "artifact_content"],
+      "allowlist_patterns": []
     }
   ],
   "sensitive_sensitivity_levels": ["confidential", "restricted"],
   "sensitive_attachment_decision": "REQUIRE_APPROVAL",
   "unknown_destination_decision": "BLOCK",
-  "false_positive_guidance": "Rules are configurable. Tune patterns or add an exceptions list per rule; never log the matched value."
+  "false_positive_guidance": "Rules are configurable: choose decision ALLOW/REQUIRE_APPROVAL/BLOCK, select kind 'regex' or 'luhn', and add per-rule allowlist_patterns (regular expressions whose matched text is ignored for that rule) to suppress known false positives. Never log the matched value."
 }

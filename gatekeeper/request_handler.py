@@ -37,6 +37,7 @@ from gatekeeper.config import Settings
 from gatekeeper.tool_executor import (
     ResourceNotFoundError,
     ToolExecutor,
+    ToolTargetChangedError,
 )
 from security.approval_manager import ApprovalManager
 from security.audit_logger import AuditLogger
@@ -60,6 +61,7 @@ from security.serializers import (
     iso,
     request_summaries,
     request_summary,
+    validation_error_payload,
 )
 from security.state_history import StateHistoryService
 from security.taint_tracker import TaintTracker, sha256_text
@@ -121,11 +123,23 @@ class RequestHandler:
     @staticmethod
     def _validation_exception(exc: ValidationError, message: str) -> HTTPException:
         # Never echo input values back; they may contain sensitive data.
-        errors = [
-            {"loc": list(error.get("loc", [])), "msg": error.get("msg", "Invalid value"), "type": error.get("type", "value_error")}
-            for error in exc.errors()
-        ]
-        return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail={"message": message, "errors": errors})
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=validation_error_payload(exc.errors(), message),
+        )
+
+    @staticmethod
+    def _audit_parameter_metadata(parameters: dict[str, Any]) -> dict[str, Any]:
+        """Shape-only parameter metadata for audit events; never includes values."""
+        metadata: dict[str, Any] = {}
+        for key, value in list(parameters.items())[:20]:
+            entry: dict[str, Any] = {"type": type(value).__name__}
+            if isinstance(value, str):
+                entry["length"] = len(value)
+            elif isinstance(value, (list, tuple, dict)):
+                entry["size"] = len(value)
+            metadata[str(key)[:60]] = entry
+        return metadata
 
     def _deny_agent(self, session: Session, agent: Agent, permission: str, action: str) -> HTTPException:
         self.audit.log(
@@ -206,7 +220,11 @@ class RequestHandler:
                     )
                 )
             elif artifact.source_type == "internal_file":
-                assert filename is not None
+                if not filename:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Internal file metadata missing",
+                    )
                 self.mock_files.register(
                     MockFile(
                         filename=filename,
@@ -620,6 +638,8 @@ class RequestHandler:
                 "task_has_untrusted": task_has_untrusted,
                 "dlp_decision": dlp_result.decision,
                 "dlp_rules": sorted({finding.rule_id for finding in dlp_result.findings}),
+                "parameter_keys": sorted(str(key)[:60] for key in parameters)[:30],
+                "parameter_metadata": self._audit_parameter_metadata(parameters),
             },
         )
 
@@ -785,7 +805,44 @@ class RequestHandler:
                 parameters=request.parameters,
                 agent=agent,
                 request_id=request.id,
+                approved_targets=list(request.target_snapshot or []),
             )
+        except ToolTargetChangedError:
+            # The executor's pinned verify-then-act check caught a target that
+            # changed after the handler-level snapshot check. No side effect
+            # happened; fail closed.
+            request.status = "blocked"
+            self.state_history.record(
+                session,
+                request,
+                to_status="blocked",
+                actor_type=actor_type,
+                actor_id=actor_id,
+                reason="target_snapshot_changed",
+                details={"tool_name": request.tool_name, "stage": "execution"},
+            )
+            self.audit.log(
+                session,
+                event_type="tool.target_changed",
+                outcome="BLOCKED",
+                actor_type=actor_type,
+                actor_id=actor_id,
+                severity="warning",
+                resource_type="tool_request",
+                resource_id=request.id,
+                correlation_id=request.id,
+                request_id=request.id,
+                details={
+                    "tool_name": request.tool_name,
+                    "reason": "target_snapshot_changed",
+                    "stage": "execution",
+                },
+            )
+            session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Tool target changed after review; execution blocked",
+            ) from None
         except Exception as exc:
             logger.error("Tool execution failed for request %s: %s", request_id, type(exc).__name__)
             session.rollback()
@@ -1213,7 +1270,11 @@ class RequestHandler:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Agent unavailable at execution time")
             self._execute_authorized(session, request.id, agent)
             refreshed = self.approvals.get(session, approval_id)
-            assert refreshed is not None
+            if refreshed is None:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Approval state unavailable",
+                )
             return self._approval_payload(session, refreshed)
 
     def list_approvals(self, session: Session) -> dict[str, Any]:

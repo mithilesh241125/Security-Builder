@@ -36,6 +36,7 @@ from database.schemas import (
 )
 from gatekeeper.agent_auth import (
     SESSION_COOKIE_NAME,
+    SESSION_HINT_COOKIE_NAME,
     AuthenticatedHuman,
     authenticate_human,
     cleanup_sessions,
@@ -73,6 +74,7 @@ from security.serializers import (
     iso,
     request_summaries,
     request_summary,
+    validation_error_payload,
 )
 from security.state_history import StateHistoryService
 from security.taint_tracker import TaintTracker
@@ -237,13 +239,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(_request: Request, exc: RequestValidationError):
         # Do not echo rejected input values; they might contain sensitive data.
-        errors = [
-            {"loc": list(error.get("loc", [])), "msg": error.get("msg", "Invalid value"), "type": error.get("type", "value_error")}
-            for error in exc.errors()
-        ]
+        payload = validation_error_payload(exc.errors(), "Request validation failed")
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            content={"detail": {"message": "Request validation failed", "errors": errors}},
+            content={"detail": payload},
         )
 
     @app.exception_handler(Exception)
@@ -437,6 +436,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             samesite="strict",
             path="/",
         )
+        # Non-credential hint so the SPA can avoid probing /auth/me (and a
+        # noisy 401 in the browser console) when nobody is signed in.
+        response.set_cookie(
+            key=SESSION_HINT_COOKIE_NAME,
+            value="1",
+            max_age=request.app.state.settings.session_ttl_seconds,
+            httponly=False,
+            secure=request.app.state.settings.session_cookie_secure,
+            samesite="strict",
+            path="/",
+        )
         return response
 
     @app.post("/api/v1/auth/logout", tags=["authentication"])
@@ -463,6 +473,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             path="/",
             secure=request.app.state.settings.session_cookie_secure,
             httponly=True,
+            samesite="strict",
+        )
+        response.delete_cookie(
+            key=SESSION_HINT_COOKIE_NAME,
+            path="/",
+            secure=request.app.state.settings.session_cookie_secure,
+            httponly=False,
             samesite="strict",
         )
         return response

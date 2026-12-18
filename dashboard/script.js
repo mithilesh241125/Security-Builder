@@ -195,12 +195,21 @@ function setUser(payload) {
   state.csrfToken = payload.csrf_token;
 }
 
+function hasSessionHint() {
+  return document.cookie.split(";").some((part) => part.trim().startsWith("bouncer_session_hint="));
+}
+
+function clearSessionHint() {
+  document.cookie = "bouncer_session_hint=; Max-Age=0; path=/; SameSite=Strict";
+}
+
 function showLogin(message) {
   state.user = null;
   state.csrfToken = null;
   state.artifacts = [];
   state.auditLogs = [];
   state.selectedArtifactId = null;
+  clearSessionHint();
   $("app-view").hidden = true;
   $("login-view").hidden = false;
   const errorBox = $("login-error");
@@ -947,6 +956,10 @@ function wireEvents() {
 
 async function init() {
   wireEvents();
+  if (!hasSessionHint()) {
+    showLogin();
+    return;
+  }
   try {
     const payload = await api("/api/v1/auth/me", { skipAuthRedirect: true });
     setUser(payload);

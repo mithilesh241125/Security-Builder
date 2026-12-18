@@ -15,25 +15,34 @@ from packaging.version import Version
 
 
 PATCHED_STARLETTE = Version("0.49.1")
-MAX_SUPPORTED_STARLETTE = Version("0.51.0")
+# 2026-12 follow-up: Starlette 0.49.3 still carried later advisories fixed only
+# in Starlette 1.x (Host/path URL reconstruction, Windows StaticFiles UNC SSRF,
+# urlencoded form limits, non-standard HTTP method dispatch). FastAPI 0.168.x
+# permits Starlette 1.x, so the project moved to the patched 1.x line.
+PATCHED_1X_STARLETTE = Version("1.3.1")
 
 
-def test_starlette_is_patched_for_range_header_dos() -> None:
+def test_starlette_is_patched_for_range_header_dos_and_later_advisories() -> None:
     installed = Version(version("starlette"))
     assert installed >= PATCHED_STARLETTE, f"Starlette {installed} is vulnerable to CVE-2025-62727"
-    assert installed < MAX_SUPPORTED_STARLETTE, "FastAPI 0.124.x requires Starlette <0.51"
+    assert installed >= PATCHED_1X_STARLETTE, (
+        f"Starlette {installed} is affected by later 2026 advisories fixed in 1.3.1+"
+    )
 
 
 def test_fastapi_starlette_constraint_is_compatible() -> None:
     from importlib.metadata import requires
 
+    from packaging.specifiers import SpecifierSet
+
     starlette_requirements = [
         item for item in (requires("fastapi") or []) if item.lower().startswith("starlette")
     ]
     assert starlette_requirements, "FastAPI metadata should declare a Starlette constraint"
-    # FastAPI 0.124.x declares starlette<0.51.0,>=0.40.0; the pinned 0.49.x
-    # line is inside that range.
-    assert any("<0.51" in item for item in starlette_requirements)
+    spec_text = starlette_requirements[0].split(";", 1)[0].strip()
+    spec = SpecifierSet(spec_text[len("starlette"):])
+    installed = version("starlette")
+    assert installed in spec, f"starlette {installed} does not satisfy FastAPI constraint {spec_text}"
 
 
 def test_file_response_endpoint_works(client) -> None:

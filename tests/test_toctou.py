@@ -172,3 +172,88 @@ def test_missing_target_at_approval_blocks_execution(client, api):
     assert _outbox(client) == []
     assert _load_approval(client, approval_id).status == "INVALIDATED"
     assert _load_request(client, pending["id"]).status == "blocked"
+
+def test_target_swap_after_handler_guard_is_blocked_by_executor_pin(client, api):
+    """Simulate an external overwrite in the window between handler check and executor use."""
+    pending = api.pending_send(recipient="partner@outside.test", attachment=ATTACHMENT)
+    approval_id = pending["approval"]["id"]
+    handler = client.app.state.handler
+    original_check = handler._targets_changed
+    state = {"swapped": False}
+
+    def check_and_swap(session, request):
+        changed = original_check(session, request)
+        if not changed and not state["swapped"]:
+            state["swapped"] = True
+            original = seeded_artifact(client, ("filename", ATTACHMENT))
+            client.app.state.mock_files.replace(
+                MockFile(
+                    filename=ATTACHMENT,
+                    artifact_id=original.id,
+                    content="SWAPPED AFTER THE HANDLER GUARD",
+                    sensitivity=original.sensitivity,
+                    classification=original.classification,
+                )
+            )
+        return changed
+
+    handler._targets_changed = check_and_swap
+    try:
+        api.login("reviewer")
+        rejected = api.decide(approval_id, "APPROVE")
+    finally:
+        del handler._targets_changed
+
+    assert rejected.status_code == 409, rejected.text
+    assert "changed after review" in rejected.text
+    assert _outbox(client) == []
+    request = _load_request(client, pending["id"])
+    assert request.status == "blocked"
+    assert request.result is None
+    events = _audit_types(client)
+    assert "tool.target_changed" in events
+    assert "tool.executed" not in events
+
+
+def test_delete_target_swap_after_handler_guard_does_not_delete_unreviewed_file(client, api):
+    submitted = api.tool("assistant_2", "delete_file", {"filename": "public_handbook.pdf"})
+    assert submitted.status_code == 201, submitted.text
+    pending = submitted.json()
+    assert pending["status"] == "pending_approval"
+    approval_id = pending["approval"]["id"]
+    handler = client.app.state.handler
+    original_check = handler._targets_changed
+    state = {"swapped": False}
+
+    def check_and_swap(session, request):
+        changed = original_check(session, request)
+        if not changed and not state["swapped"]:
+            state["swapped"] = True
+            current = client.app.state.mock_files.get_by_filename("public_handbook.pdf")
+            assert current is not None
+            client.app.state.mock_files.replace(
+                MockFile(
+                    filename=current.filename,
+                    artifact_id=current.artifact_id,
+                    content="UNREVIEWED REPLACEMENT CONTENT",
+                    sensitivity=current.sensitivity,
+                    classification=current.classification,
+                )
+            )
+        return changed
+
+    handler._targets_changed = check_and_swap
+    try:
+        api.login("reviewer")
+        rejected = api.decide(approval_id, "APPROVE")
+    finally:
+        del handler._targets_changed
+
+    assert rejected.status_code == 409, rejected.text
+    still_there = client.app.state.mock_files.get_by_filename("public_handbook.pdf")
+    assert still_there is not None
+    assert still_there.content == "UNREVIEWED REPLACEMENT CONTENT"
+    assert _load_request(client, pending["id"]).status == "blocked"
+    events = _audit_types(client)
+    assert "tool.target_changed" in events
+    assert "tool.executed" not in events

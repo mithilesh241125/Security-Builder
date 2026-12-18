@@ -25,11 +25,11 @@ from database.schemas import (
     SendEmailParams,
     UpdateCustomerRecordParams,
 )
-from security.taint_tracker import TaintTracker
+from security.taint_tracker import TaintTracker, sha256_text
 from tools.mock_company_db import MockCompanyDB
 from tools.mock_documents import MockDocumentService
 from tools.mock_email import MockEmailService
-from tools.mock_files import MockFileService
+from tools.mock_files import MockFile, MockFileService
 
 
 class ToolExecutionError(RuntimeError):
@@ -38,6 +38,10 @@ class ToolExecutionError(RuntimeError):
 
 class ResourceNotFoundError(ToolExecutionError):
     """A referenced message, file or customer does not exist."""
+
+
+class ToolTargetChangedError(ToolExecutionError):
+    """The live target no longer matches the artifact snapshot a human approved."""
 
 
 class ToolNotAllowedError(ToolExecutionError):
@@ -119,6 +123,7 @@ class ToolExecutor:
         parameters: dict[str, Any],
         agent: Agent,
         request_id: str,
+        approved_targets: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if tool_name not in ALLOWED_TOOLS:
             raise ToolNotAllowedError("Tool is not executable through the allowlisted executor")
@@ -134,17 +139,54 @@ class ToolExecutor:
             "delete_file": self._delete_file,
             "update_customer_record": self._update_customer_record,
         }
-        return dispatch[tool_name](session, params=params, agent=agent, request_id=request_id)
+        return dispatch[tool_name](
+            session,
+            params=params,
+            agent=agent,
+            request_id=request_id,
+            approved_targets=approved_targets,
+        )
+
+    # ---- Target pinning helpers ----
+
+    @staticmethod
+    def _expected_hash(approved_targets: list[dict[str, Any]] | None, artifact_id: str) -> str | None:
+        for target in approved_targets or ():
+            if target.get("artifact_id") == artifact_id and isinstance(target.get("sha256"), str):
+                return target["sha256"]
+        return None
+
+    def _verify_file_target(self, mock_file: MockFile, approved_targets: list[dict[str, Any]] | None) -> None:
+        """Fail closed unless the live mock file is exactly the approved artifact version.
+
+        Callers must hold ``mock_files.locked()`` so the check and the action
+        are atomic with respect to concurrent replacement/deletion.
+        """
+        expected = self._expected_hash(approved_targets, mock_file.artifact_id)
+        if expected is None or sha256_text(mock_file.content) != expected:
+            raise ToolTargetChangedError("File target does not match the approved artifact snapshot")
 
     # ---- Individual simulated tools ----
 
-    def _read_email(self, session: Session, *, params: dict, agent: Agent, request_id: str) -> dict:
+    def _read_email(
+        self,
+        session: Session,
+        *,
+        params: dict,
+        agent: Agent,
+        request_id: str,
+        approved_targets: list[dict[str, Any]] | None = None,
+    ) -> dict:
         message = self.mock_email.get_message(params["message_id"])
         if message is None:
             raise ResourceNotFoundError("Email message not found")
         source_artifact = session.get(Artifact, message.artifact_id)
         if source_artifact is None:
             raise ToolExecutionError("Email provenance artifact is missing")
+        if approved_targets is not None:
+            expected = self._expected_hash(approved_targets, source_artifact.id)
+            if expected is None or sha256_text(source_artifact.content) != expected:
+                raise ToolTargetChangedError("Email source artifact does not match the approved snapshot")
         output = self.taint_tracker.record_derived_artifact(
             session,
             creator_agent_id=agent.id,
@@ -166,7 +208,15 @@ class ToolExecutor:
             "output_artifact_id": output.id,
         }
 
-    def _search_documents(self, session: Session, *, params: dict, agent: Agent, request_id: str) -> dict:
+    def _search_documents(
+        self,
+        session: Session,
+        *,
+        params: dict,
+        agent: Agent,
+        request_id: str,
+        approved_targets: list[dict[str, Any]] | None = None,
+    ) -> dict:
         documents = self.mock_documents.search(params["query"], agent.clearance)
         results: list[dict[str, Any]] = []
         artifacts: list[Artifact] = []
@@ -202,17 +252,41 @@ class ToolExecutor:
             output_artifact_id = output.id
         return {"query": params["query"], "results": results, "output_artifact_id": output_artifact_id}
 
-    def _send_email(self, session: Session, *, params: dict, agent: Agent, request_id: str) -> dict:
+    def _send_email(
+        self,
+        session: Session,
+        *,
+        params: dict,
+        agent: Agent,
+        request_id: str,
+        approved_targets: list[dict[str, Any]] | None = None,
+    ) -> dict:
         attachment = params.get("attachment")
-        if attachment and self.mock_files.get_by_filename(attachment) is None:
-            raise ResourceNotFoundError("Attachment not found")
-        sent = self.mock_email.send(
-            recipient=params["recipient"],
-            subject=params["subject"],
-            body=params["body"],
-            attachment=attachment,
-            agent_id=agent.id,
-        )
+        if attachment:
+            # Verify the exact approved artifact version and send while holding
+            # the registry lock, so an out-of-band replacement cannot race
+            # between the snapshot check and the side effect.
+            with self.mock_files.locked():
+                mock_file = self.mock_files.get_by_filename(attachment)
+                if mock_file is None:
+                    raise ResourceNotFoundError("Attachment not found")
+                if approved_targets is not None:
+                    self._verify_file_target(mock_file, approved_targets)
+                sent = self.mock_email.send(
+                    recipient=params["recipient"],
+                    subject=params["subject"],
+                    body=params["body"],
+                    attachment=attachment,
+                    agent_id=agent.id,
+                )
+        else:
+            sent = self.mock_email.send(
+                recipient=params["recipient"],
+                subject=params["subject"],
+                body=params["body"],
+                attachment=None,
+                agent_id=agent.id,
+            )
         return {
             "status": "sent",
             "simulated": True,
@@ -220,13 +294,35 @@ class ToolExecutor:
             "attachment": attachment,
         }
 
-    def _delete_file(self, session: Session, *, params: dict, agent: Agent, request_id: str) -> dict:
-        removed = self.mock_files.delete(params["filename"])
+    def _delete_file(
+        self,
+        session: Session,
+        *,
+        params: dict,
+        agent: Agent,
+        request_id: str,
+        approved_targets: list[dict[str, Any]] | None = None,
+    ) -> dict:
+        with self.mock_files.locked():
+            mock_file = self.mock_files.get_by_filename(params["filename"])
+            if mock_file is None:
+                raise ResourceNotFoundError("File not found")
+            if approved_targets is not None:
+                self._verify_file_target(mock_file, approved_targets)
+            removed = self.mock_files.delete(params["filename"])
         if removed is None:
             raise ResourceNotFoundError("File not found")
         return {"status": "deleted", "simulated": True, "filename": removed.filename}
 
-    def _update_customer_record(self, session: Session, *, params: dict, agent: Agent, request_id: str) -> dict:
+    def _update_customer_record(
+        self,
+        session: Session,
+        *,
+        params: dict,
+        agent: Agent,
+        request_id: str,
+        approved_targets: list[dict[str, Any]] | None = None,
+    ) -> dict:
         fields: dict[str, str] = params["fields"]
         # Re-validate to keep the tool safe even if called with unvalidated parameters.
         cleaned = CustomerFields.model_validate(fields).model_dump(exclude_none=True)

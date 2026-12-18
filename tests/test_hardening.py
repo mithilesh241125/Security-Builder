@@ -280,3 +280,272 @@ def test_dashboard_requests_endpoint_is_not_n_plus_one(client, api):
 
     # Query count must not grow with the number of requests returned.
     assert large_count == small_count, (small_count, large_count)
+
+
+def test_agent_last_seen_is_not_rewritten_inside_throttle_window(client, settings):
+    recent = utcnow() - timedelta(seconds=5)
+    with client.app.state.db.session_scope() as session:
+        agent = session.get(Agent, "assistant_3")
+        agent.last_seen_at = recent
+        session.commit()
+
+    throttled = replace(settings, agent_last_seen_throttle_seconds=60)
+    client.app.state.settings = throttled
+    response = client.get(
+        "/api/v1/artifacts",
+        headers={"Authorization": f"Bearer {settings.assistant_3_key}"},
+    )
+    assert response.status_code == 200
+    with client.app.state.db.session_scope() as session:
+        stored = session.get(Agent, "assistant_3").last_seen_at
+        assert stored == recent
+
+
+def test_cleanup_sessions_preserves_active_sessions(client):
+    now = utcnow()
+    with client.app.state.db.session_scope() as session:
+        user = session.scalar(select(HumanUser).where(HumanUser.username == "admin"))
+        session.add(
+            HumanSession(
+                token_hash=hash_token("active-token"),
+                user_id=user.id,
+                csrf_token="csrf-active",
+                created_at=now,
+                expires_at=now + timedelta(hours=8),
+            )
+        )
+        session.commit()
+
+    with client.app.state.db.session_scope() as session:
+        cleanup_sessions(session, retention_days=30)
+        active = session.get(HumanSession, hash_token("active-token"))
+        assert active is not None
+        assert active.revoked_at is None
+        assert active.expires_at > now
+
+
+def test_security_headers_middleware_preserves_multiple_set_cookie_headers(tmp_path):
+    settings = build_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as test_client:
+        login = test_client.post(
+            "/api/v1/auth/login",
+            json={"username": settings.reviewer_username, "password": TEST_PASSWORDS["reviewer"]},
+        )
+        assert login.status_code == 200, login.text
+        cookies = login.headers.get_list("set-cookie")
+        session_headers = [value for value in cookies if value.startswith("bouncer_session=")]
+        hint_headers = [value for value in cookies if value.startswith("bouncer_session_hint=")]
+        assert len(session_headers) == 1, cookies
+        assert "httponly" in session_headers[0].lower()
+        assert len(hint_headers) == 1, cookies
+        assert "httponly" not in hint_headers[0].lower()
+
+        csrf = login.json()["csrf_token"]
+        logout = test_client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf})
+        assert logout.status_code == 200, logout.text
+        cleared = logout.headers.get_list("set-cookie")
+        assert any(value.startswith("bouncer_session=") and "Max-Age=0" in value for value in cleared), cleared
+        assert any(value.startswith("bouncer_session_hint=") and "Max-Age=0" in value for value in cleared), cleared
+
+
+def test_mock_file_service_conflicts_are_rejected_and_idempotent_registration_allowed():
+    from tools.conflicts import MockResourceConflict
+    from tools.mock_files import MockFile, MockFileService
+
+    service = MockFileService()
+    original = MockFile("Report.pdf", "art_1", "original content", "internal", "GREEN")
+    service.register(original)
+    # Exact re-registration is idempotent; a differing record under the same
+    # case-insensitive key is rejected instead of silently replacing content.
+    service.register(MockFile("Report.pdf", "art_1", "original content", "internal", "GREEN"))
+    with pytest.raises(MockResourceConflict):
+        service.register(MockFile("REPORT.PDF", "art_1", "different content", "internal", "GREEN"))
+    with pytest.raises(MockResourceConflict):
+        service.register(MockFile("report.pdf", "art_1", "different content", "internal", "GREEN"))
+    stored = service.get_by_filename("report.pdf")
+    assert stored == original
+
+
+def test_mock_document_and_email_services_reject_conflicting_registration():
+    from datetime import datetime, timezone
+
+    from tools.conflicts import MockResourceConflict
+    from tools.mock_documents import MockDocument, MockDocumentService
+    from tools.mock_email import MockEmailService, MockMessage
+
+    documents = MockDocumentService()
+    doc = MockDocument("doc_1", "art_doc", "Policy", "Original text", "internal")
+    documents.register(doc)
+    documents.register(MockDocument("doc_1", "art_doc", "Policy", "Original text", "internal"))
+    with pytest.raises(MockResourceConflict):
+        documents.register(MockDocument("doc_1", "art_other", "Policy", "Changed text", "internal"))
+    assert documents.all_documents() == [doc]
+
+    email = MockEmailService()
+    received_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    message = MockMessage("msg_1", "art_mail", "sender@external.test", "Hi", "Original body", "inbox@company.example", received_at)
+    email.register_inbox_message(message)
+    email.register_inbox_message(
+        MockMessage("msg_1", "art_mail", "sender@external.test", "Hi", "Original body", "inbox@company.example", received_at)
+    )
+    with pytest.raises(MockResourceConflict):
+        email.register_inbox_message(
+            MockMessage("msg_1", "art_other", "sender@external.test", "Hi", "Tampered body", "inbox@company.example", received_at)
+        )
+    assert email.get_message("msg_1") == message
+    assert email.list_inbox_ids() == ["msg_1"]
+
+
+def test_concurrent_conflicting_mock_registration_has_a_single_winner():
+    import threading
+
+    from tools.conflicts import MockResourceConflict
+    from tools.mock_files import MockFile, MockFileService
+
+    service = MockFileService()
+    barrier = threading.Barrier(2)
+    successes: list[str] = []
+    conflicts: list[MockResourceConflict] = []
+    guard = threading.Lock()
+
+    def register(content: str) -> None:
+        barrier.wait(timeout=5)
+        try:
+            service.register(MockFile("shared.txt", "art_shared", content, "internal", "GREEN"))
+        except MockResourceConflict as exc:
+            with guard:
+                conflicts.append(exc)
+        else:
+            with guard:
+                successes.append(content)
+
+    threads = [threading.Thread(target=register, args=(f"content-{index}",)) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(successes) == 1, successes
+    assert len(conflicts) == 1, conflicts
+    stored = service.get_by_filename("shared.txt")
+    assert stored is not None and stored.content == successes[0]
+
+
+def test_restart_rehydrates_seeded_mocks_from_db_but_not_in_memory_outbox_or_overrides(tmp_path):
+    from tools.mock_files import MockFile
+
+    settings = build_settings(tmp_path)
+    first = create_app(settings)
+    with TestClient(first) as client:
+        pending = client.post(
+            "/api/v1/tool-requests",
+            headers={"Authorization": f"Bearer {settings.assistant_2_key}"},
+            json={
+                "tool_name": "send_email",
+                "parameters": {
+                    "recipient": "partner@outside.test",
+                    "subject": "Quarterly forecast",
+                    "body": "Please review the attached forecast.",
+                    "attachment": "confidential_report.pdf",
+                },
+                "input_artifact_ids": [],
+            },
+        )
+        assert pending.status_code == 201, pending.text
+        approval_id = pending.json()["approval"]["id"]
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"username": settings.reviewer_username, "password": TEST_PASSWORDS["reviewer"]},
+        )
+        decided = client.post(
+            f"/api/v1/approvals/{approval_id}/decision",
+            json={"decision": "APPROVE"},
+            headers={"X-CSRF-Token": login.json()["csrf_token"]},
+        )
+        assert decided.status_code == 200, decided.text
+        assert len(client.app.state.mock_email.outbox()) == 1
+
+        external = client.post(
+            "/api/v1/ingest/external",
+            headers={"Authorization": f"Bearer {settings.assistant_1_key}"},
+            json={
+                "source_type": "external_email",
+                "content": "External message that must survive restart in the inbox.",
+                "source_identifier": "sender@external.test",
+                "title": "Restart mail",
+                "metadata": {},
+            },
+        )
+        assert external.status_code == 201, external.text
+        message_id = external.json()["metadata"]["message_id"]
+
+        original = client.app.state.mock_files.get_by_filename("confidential_report.pdf")
+        assert original is not None
+        client.app.state.mock_files.replace(
+            MockFile(
+                filename=original.filename,
+                artifact_id=original.artifact_id,
+                content="OUT-OF-BAND OVERRIDE",
+                sensitivity=original.sensitivity,
+                classification=original.classification,
+            )
+        )
+        assert client.app.state.mock_files.delete("public_handbook.pdf") is not None
+
+    second = create_app(settings)
+    with TestClient(second) as client:
+        # In-memory outbox and out-of-band file registry edits are not durable.
+        assert client.app.state.mock_email.outbox() == []
+        restored = client.app.state.mock_files.get_by_filename("confidential_report.pdf")
+        assert restored is not None
+        assert restored.content != "OUT-OF-BAND OVERRIDE"
+        assert "SIMULATED CONFIDENTIAL REPORT" in restored.content
+        assert client.app.state.mock_files.get_by_filename("public_handbook.pdf") is not None
+        # Inbox messages are rebuilt from artifact rows stored in SQLite.
+        assert message_id in client.app.state.mock_email.list_inbox_ids()
+        # Durable DB records are still present after restart.
+        artifacts = client.get(
+            "/api/v1/artifacts", headers={"Authorization": f"Bearer {settings.assistant_1_key}"}
+        )
+        assert artifacts.status_code == 200
+        assert artifacts.json()["count"] >= 3
+
+
+def test_credential_rotation_is_idempotent_and_does_not_duplicate_accounts(client, settings):
+    from sqlalchemy import func
+
+    from database.models import HumanUser
+
+    with client.app.state.db.session_scope() as session:
+        before_users = session.scalar(select(func.count()).select_from(HumanUser))
+        before_agents = session.scalar(select(func.count()).select_from(Agent))
+
+    rotated_password = "Rotated-Admin-Pass-789!"
+    rotated_settings = replace(
+        settings,
+        admin_password=rotated_password,
+        assistant_2_key="test-assistant-2-rotated-key",
+    )
+    with client.app.state.db.session_scope() as session:
+        seed_identities(session, rotated_settings)
+    with client.app.state.db.session_scope() as session:
+        admin = session.scalar(select(HumanUser).where(HumanUser.username == settings.admin_username))
+        first_hash = admin.password_hash
+        assert verify_password(rotated_password, first_hash)
+        assert session.scalar(select(func.count()).select_from(HumanUser)) == before_users
+        assert session.scalar(select(func.count()).select_from(Agent)) == before_agents
+
+    # Running bootstrap again with the same configured password is a no-op.
+    with client.app.state.db.session_scope() as session:
+        seed_identities(session, rotated_settings)
+    with client.app.state.db.session_scope() as session:
+        admin = session.scalar(select(HumanUser).where(HumanUser.username == settings.admin_username))
+        assert admin.password_hash == first_hash
+        assert session.scalar(select(func.count()).select_from(HumanUser)) == before_users
+
+    old_key = client.get("/api/v1/artifacts", headers={"Authorization": f"Bearer {settings.assistant_2_key}"})
+    assert old_key.status_code == 401
+    new_key = client.get(
+        "/api/v1/artifacts", headers={"Authorization": f"Bearer {rotated_settings.assistant_2_key}"}
+    )
+    assert new_key.status_code == 200, new_key.text

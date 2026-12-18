@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Iterator
 
 from tools.conflicts import MockResourceConflict
 
@@ -24,6 +26,16 @@ class MockFileService:
     @staticmethod
     def _key(filename: str) -> str:
         return filename.casefold()
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold the registry lock across a verify-then-act sequence.
+
+        The executor uses this so a concurrent ``replace()``/``delete()``
+        cannot slip between verifying the approved artifact and using it.
+        """
+        with self._lock:
+            yield
 
     def register(self, mock_file: MockFile) -> None:
         with self._lock:

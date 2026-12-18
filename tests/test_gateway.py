@@ -731,7 +731,17 @@ def test_sec_18_audit_logs_are_redacted_append_only_and_complete(client, api):
     assert executed_event.correlation_id == pending["id"]
     assert executed_event.resource_id == pending["id"]
 
-    # Defensive redaction in the audit logger itself.
+    # Request-level audit entries carry parameter *metadata* (keys/types/lengths),
+    # never the parameter values, and include request_id/client_ip/provenance fields.
+    requested_event = next(event for event in audit_events(client) if event.event_type == "tool.requested")
+    assert requested_event.request_id == pending["id"]
+    assert requested_event.client_ip
+    assert requested_event.provenance_refs == []
+    assert "subject" in requested_event.details["parameter_keys"]
+    assert requested_event.details["parameter_metadata"]["subject"]["type"] == "str"
+    assert requested_event.details["parameter_metadata"]["subject"]["length"] == len("Audit hygiene check")
+
+    # Defensive redaction in the audit logger itself, including nested structures.
     with database_session(client) as session:
         client.app.state.audit.log(
             session,
@@ -750,8 +760,8 @@ def test_sec_18_audit_logs_are_redacted_append_only_and_complete(client, api):
                 "token": "tok",
                 "safe": "kept",
                 "long": "x" * 300,
-                "items": ["y" * 200, "z", {"nested": True}],
-                "nested": {"a": 1},
+                "items": ["y" * 200, "z", {"nested": True, "api_key": "sk-nested"}],
+                "nested": {"a": 1, "password": "nested-secret", "inner": {"token": "tok-2", "safe": "ok"}},
             },
         )
         session.commit()
@@ -762,8 +772,20 @@ def test_sec_18_audit_logs_are_redacted_append_only_and_complete(client, api):
         assert stored[key] == "[redacted]", key
     assert stored["safe"] == "kept"
     assert len(stored["long"]) == 200
-    assert stored["items"] == ["y" * 100, "z"]
-    assert stored["nested"] == "[structured]"
+    assert stored["items"] == [
+        "y" * 100,
+        "z",
+        {"nested": True, "api_key": "[redacted]"},
+    ]
+    assert stored["nested"] == {
+        "a": 1,
+        "password": "[redacted]",
+        "inner": {"token": "[redacted]", "safe": "ok"},
+    }
+    assert "hunter2" not in json.dumps(stored)
+    assert "nested-secret" not in json.dumps(stored)
+    assert "tok-2" not in json.dumps(stored)
+    assert "sk-nested" not in json.dumps(stored)
 
     # Append-only at the database level: UPDATE and DELETE are rejected by triggers.
     with database_session(client) as session:
